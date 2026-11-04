@@ -36,7 +36,7 @@ export function Plan({ store }: { store: Store }) {
                     <span className="item-name">{item.name}</span>
                     <span className="pill">{current?.enabled ? '啟用中' : '已停用'}</span>
                   </div>
-                  <p className="muted" style={{ margin: '4px 0' }}>
+                  <p className="muted meta" style={{ margin: '4px 0' }}>
                     {describeVersion(item, current)}
                   </p>
                   <div className="row">

@@ -76,8 +76,12 @@ test('the week matrix keeps history judged by the standard of its own day', asyn
   await page.getByRole('button', { name: '今天' }).click()
 
   await openWeek(page)
-  // The rolling window always ends on the selected date, so yesterday is
-  // always visible — no Monday special case anymore.
+  // The table is a calendar week (owner 2026-09-02), so on a Monday yesterday
+  // belongs to the previous week and is off screen until one step back. The
+  // browser's clock decides, as it does for the app.
+  if ((await page.evaluate(() => new Date().getDay())) === 1) {
+    await page.getByRole('button', { name: '‹ 上一週' }).click()
+  }
   const bentoRow = page.locator('tr').filter({ hasText: '便當達標' })
   await expect(bentoRow.locator('.cell-badge', { hasText: '🥉' })).toHaveCount(1)
 })

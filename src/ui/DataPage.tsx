@@ -105,7 +105,7 @@ export function DataPage({ store }: { store: Store }) {
       <div className="card">
         <h3>目前資料</h3>
         <StatsTable label="這台裝置" stats={currentStats} />
-        <p className="muted">
+        <p className="muted meta">
           最近備份：
           {store.snapshot.settings.lastBackupAt
             ? new Date(store.snapshot.settings.lastBackupAt).toLocaleString('zh-TW')
@@ -114,7 +114,7 @@ export function DataPage({ store }: { store: Store }) {
         <button type="button" className="primary" onClick={() => void downloadBackup()}>
           下載備份 JSON
         </button>
-        <p className="muted">
+        <p className="muted meta">
           檔名 {backupFilename(today())}・app {APP_VERSION}。請把它存到這台裝置以外的地方。
         </p>
       </div>

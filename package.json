@@ -12,7 +12,9 @@
     "test:watch": "vitest",
     "icons": "node scripts/gen-icons.mjs",
     "test:e2e": "npm run build && playwright test",
-    "test:all": "vitest run && npm run test:e2e"
+    "test:all": "vitest run && npm run test:e2e",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
   },
   "dependencies": {
     "idb": "^8.0.3",
@@ -26,6 +28,7 @@
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.4",
     "fake-indexeddb": "^6.2.5",
+    "prettier": "^3.9.10",
     "typescript": "^7.0.2",
     "vite": "^8.1.5",
     "vite-plugin-pwa": "^1.3.0",

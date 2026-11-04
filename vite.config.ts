@@ -57,8 +57,9 @@ export default defineConfig({
         scope: BASE,
         display: 'standalone',
         orientation: 'any',
-        background_color: '#f3f4ef',
-        theme_color: '#1f3d2e',
+        // The shared web theme's --paper (pocs/theme/web/theme.css in my-poc).
+        background_color: '#dcebd8',
+        theme_color: '#dcebd8',
         icons: [
           { src: 'icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
           { src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
@@ -67,6 +68,9 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,png,svg,woff2}'],
+        // 芫荽 (public/fonts/iansui.woff2) is ~2.9 MB; Workbox skips anything
+        // over 2 MiB by default, which would leave the iPhone without it offline.
+        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
         navigateFallback: `${BASE}index.html`,
         cleanupOutdatedCaches: true,
       },
