@@ -22,8 +22,8 @@
     'Source Sans 3', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang TC',
     'Noto Sans TC', sans-serif;
   --font-mono: Menlo, ui-monospace, 'SF Mono', monospace;
-  --text-weight: 300; /* reading text */
-  --title-weight: 400; /* titles are set by size, never bold (芫荽 has one weight) */
+  --text-weight: 250; /* reading text (owner 2026-11-05: 300 read too bold) */
+  --title-weight: 350; /* titles are set by size, never bold (芫荽 has one weight) */
   --strong-weight: 700;
 
   /* the app's own names for those tokens (no other colours) */
@@ -45,10 +45,11 @@
    page user-installed fonts). Licences: public/fonts/*-OFL.txt. */
 @font-face {
   font-family: 'EN Atkinson';
-  /* Latin subset, static weight 300 (made by rusty-helper's install.sh);
-     titles ask for 400 and get this face, which is acceptable. */
+  /* Latin subset, static weight 250 (rusty-helper's install.sh cuts it as
+     atkinson-250.woff2; copied here under this name, owner 2026-11-05);
+     titles ask for 350 and get this face, which is acceptable. */
   src: url('/fonts/atkinson.woff2') format('woff2');
-  font-weight: 300 400;
+  font-weight: 250 350;
   font-style: normal;
   font-display: swap;
   unicode-range:
