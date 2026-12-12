@@ -113,6 +113,14 @@ export function useStore(): Store {
     void reload()
   }, [reload])
 
+  // The server build fires this when the page comes back and another device has written meanwhile
+  // (src/lib/db-server.ts); the IndexedDB build never does.
+  useEffect(() => {
+    const onStale = () => void reload()
+    window.addEventListener('checkin:stale', onStale)
+    return () => window.removeEventListener('checkin:stale', onStale)
+  }, [reload])
+
   const versionsByItem = useMemo(() => groupVersionsByItem(snapshot.versions), [snapshot.versions])
   const recordsByKey = useMemo(() => {
     const m = new Map<string, DayRecord>()

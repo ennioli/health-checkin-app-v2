@@ -36,50 +36,73 @@ const buildId = (() => {
   }
 })()
 
-export default defineConfig({
-  base: BASE,
-  server: { https },
-  define: { __BUILD_ID__: JSON.stringify(buildId) },
-  plugins: [
-    react(),
-    VitePWA({
-      // 'prompt', never 'autoUpdate': a new service worker must not take over
-      // mid-edit and discard input the user has not submitted yet.
-      registerType: 'prompt',
-      injectRegister: 'auto',
-      includeAssets: ['apple-touch-icon.png'],
-      manifest: {
-        name: 'Health Check-in',
-        short_name: 'Check-in',
-        description: '每日健康簽到：睡眠、飲食、體重、運動、心境',
-        lang: 'zh-TW',
-        start_url: BASE,
-        scope: BASE,
-        display: 'standalone',
-        orientation: 'any',
-        // The shared web theme's --paper (pocs/theme/web/theme.css in my-poc).
-        background_color: '#dcebd8',
-        theme_color: '#dcebd8',
-        icons: [
-          { src: 'icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
-          { src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
-          { src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
-        ],
-      },
-      workbox: {
-        globPatterns: ['**/*.{js,css,html,png,svg,woff2}'],
-        // 芫荽 (public/fonts/iansui.woff2) is ~2.9 MB; Workbox skips anything
-        // over 2 MiB by default, which would leave the iPhone without it offline.
-        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
-        navigateFallback: `${BASE}index.html`,
-        cleanupOutdatedCaches: true,
-      },
-      devOptions: { enabled: true, type: 'module', navigateFallback: 'index.html' },
-    }),
-  ],
-  test: {
-    environment: 'node',
-    setupFiles: ['./src/test/setup.ts'],
-    include: ['src/**/*.test.ts'],
-  },
+// `vite build --mode server` (npm run build:server) makes the home-server build: served from the root of its own
+// origin next to its /api, storage through src/lib/db-server.ts instead of IndexedDB, and no service worker. The
+// default build (GitHub Pages) is unchanged.
+export default defineConfig(({ mode }) => {
+  const serverBuild = mode === 'server'
+  return {
+    base: serverBuild ? '/' : BASE,
+    server: { https },
+    define: { __BUILD_ID__: JSON.stringify(buildId) },
+    resolve: serverBuild
+      ? {
+          alias: [
+            // './lib/db' and '../lib/db' → the server layer (same exports).
+            { find: /^(\.{1,2}\/(?:[\w-]+\/)*lib)\/db$/, replacement: '$1/db-server' },
+            {
+              find: 'virtual:pwa-register/react',
+              replacement: resolve(import.meta.dirname, 'src/lib/pwa-register-stub.ts'),
+            },
+          ],
+        }
+      : undefined,
+    build: serverBuild ? { outDir: 'dist-server', emptyOutDir: true } : undefined,
+    plugins: [
+      react(),
+      ...(serverBuild
+        ? []
+        : [
+            VitePWA({
+              // 'prompt', never 'autoUpdate': a new service worker must not take over
+              // mid-edit and discard input the user has not submitted yet.
+              registerType: 'prompt',
+              injectRegister: 'auto',
+              includeAssets: ['apple-touch-icon.png'],
+              manifest: {
+                name: 'Health Check-in',
+                short_name: 'Check-in',
+                description: '每日健康簽到：睡眠、飲食、體重、運動、心境',
+                lang: 'zh-TW',
+                start_url: BASE,
+                scope: BASE,
+                display: 'standalone',
+                orientation: 'any',
+                // The shared web theme's --paper (pocs/theme/web/theme.css in my-poc).
+                background_color: '#dcebd8',
+                theme_color: '#dcebd8',
+                icons: [
+                  { src: 'icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+                  { src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+                  { src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+                ],
+              },
+              workbox: {
+                globPatterns: ['**/*.{js,css,html,png,svg,woff2}'],
+                // 芫荽 (public/fonts/iansui.woff2) is ~2.9 MB; Workbox skips anything
+                // over 2 MiB by default, which would leave the iPhone without it offline.
+                maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+                navigateFallback: `${BASE}index.html`,
+                cleanupOutdatedCaches: true,
+              },
+              devOptions: { enabled: true, type: 'module', navigateFallback: 'index.html' },
+            }),
+          ]),
+    ],
+    test: {
+      environment: 'node',
+      setupFiles: ['./src/test/setup.ts'],
+      include: ['src/**/*.test.ts'],
+    },
+  }
 })

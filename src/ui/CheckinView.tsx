@@ -127,6 +127,8 @@ export function CheckinView({
   const backupDue = useMemo(
     () =>
       isToday &&
+      // The server build keeps the data on the home server; there is no device copy to back up.
+      import.meta.env.MODE !== 'server' &&
       backupReminderDue(
         store.snapshot.settings.lastBackupAt,
         store.snapshot.records.map((r) => r.date),
