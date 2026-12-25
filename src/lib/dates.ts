@@ -15,6 +15,33 @@ export function today(now: Date = new Date()): string {
   return toDateKey(now)
 }
 
+/** The day he is in: until four in the morning he is still ending the one before (the border in lib/collapse.ts). */
+export function wakingDay(now: Date = new Date()): string {
+  return now.getHours() < 4 ? addDays(today(now), -1) : today(now)
+}
+
+/** The day on the screen, and the one he is in. */
+export interface ShownDay {
+  date: string
+  wakingDay: string
+}
+
+/** The day he turns to, or opens the page on. */
+export const turnedTo = (date: string, now: Date = new Date()): ShownDay => ({
+  date,
+  wakingDay: wakingDay(now),
+})
+
+/**
+ * Where a page that stays open stands as the clock goes on: on a day he turned back to it stays; from the day he was
+ * in, or the one that had just begun at midnight, it goes on to the one he is in now.
+ */
+export function goneOn(shown: ShownDay, now: Date = new Date()): ShownDay {
+  const day = wakingDay(now)
+  if (shown.wakingDay === day) return shown
+  return { date: shown.date < shown.wakingDay ? shown.date : day, wakingDay: day }
+}
+
 export function isValidDateKey(s: unknown): s is string {
   if (typeof s !== 'string' || !DATE_RE.test(s)) return false
   const [y, m, d] = s.split('-').map(Number)

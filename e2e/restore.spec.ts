@@ -164,6 +164,17 @@ test.describe('restore', () => {
     await expect(confirm).toBeEnabled()
   })
 
+  test('the line he confirms names the safety backup as it is in the downloads folder', async ({
+    page,
+  }) => {
+    await resetToDataPage(page)
+    await upload(page, 'good.json', JSON.stringify(historyBackup()))
+    const download = page.waitForEvent('download')
+    await page.getByRole('button', { name: '下載目前資料的 safety backup' }).click()
+    const name = (await download).suggestedFilename()
+    await expect(page.getByText('safety backup 檔案真的存下來了')).toContainText(name)
+  })
+
   test('cancelling changes nothing', async ({ page }) => {
     await resetToDataPage(page)
     const currentCard = page.locator('.card').filter({ hasText: '目前資料' }).locator('.compare')

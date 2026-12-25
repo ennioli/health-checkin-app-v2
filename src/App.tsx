@@ -1,5 +1,6 @@
-import { useState } from 'react'
-import { addDays, formatDateHuman, today } from './lib/dates'
+import { useEffect, useState } from 'react'
+import { flushSync } from 'react-dom'
+import { addDays, formatDateHuman, goneOn, today, turnedTo } from './lib/dates'
 import { useStore } from './store'
 import { About } from './ui/About'
 import { CheckinView } from './ui/CheckinView'
@@ -20,9 +21,50 @@ const SUBPAGE_TITLE = {
   about: '關於',
 } as const
 
+const CLOCK_MS = 30_000
+
+/** The day on the screen. It goes on with the clock, or what he taps in the morning would count for yesterday. */
+function useDate() {
+  const [shown, setShown] = useState(() => turnedTo(today()))
+  useEffect(() => {
+    /** Where the input method holds half a word. The day waits for the rest of it. */
+    let halfAWord: EventTarget | null = null
+    const compose = ({ type, target }: Event) =>
+      void (halfAWord = type === 'compositionstart' ? target : null)
+    // At once, so that a tap or a key that comes before any other sign of the morning is already one on the new day.
+    const goOn = () => {
+      const box = document.activeElement
+      if (halfAWord && halfAWord === box) return
+      flushSync(() => setShown((shown) => goneOn(shown)))
+      if (box?.isConnected) return
+      // The note of the new day is a box of its own (ui/controls.tsx): what he types goes on there.
+      const note = document.getElementById(box?.id ?? '')
+      if (!(note instanceof HTMLTextAreaElement)) return
+      note.focus()
+      note.setSelectionRange(note.value.length, note.value.length)
+    }
+    const signs = ['visibilitychange', 'click', 'keydown']
+    const words = ['compositionstart', 'compositionend']
+    for (const sign of signs) window.addEventListener(sign, goOn, true)
+    for (const event of words) window.addEventListener(event, compose, true)
+    const clock = setInterval(goOn, CLOCK_MS)
+    return () => {
+      for (const sign of signs) window.removeEventListener(sign, goOn, true)
+      for (const event of words) window.removeEventListener(event, compose, true)
+      clearInterval(clock)
+    }
+  }, [])
+  // The server build's message about an entry says its day when that is not this one (lib/db-server.ts).
+  useEffect(
+    () => void window.dispatchEvent(new CustomEvent('checkin:day', { detail: shown.date })),
+    [shown.date],
+  )
+  return [shown, (date: string) => setShown(turnedTo(date))] as const
+}
+
 export default function App() {
   const store = useStore()
-  const [date, setDate] = useState(today())
+  const [{ date, wakingDay }, setDate] = useDate()
   const [menuOpen, setMenuOpen] = useState(false)
   const [subPage, setSubPage] = useState<SubPage>(null)
 
@@ -72,7 +114,6 @@ export default function App() {
             <WeekView
               store={store}
               date={date}
-              onDateChange={setDate}
               onPickDate={(d) => {
                 setDate(d)
                 setSubPage(null)
@@ -152,7 +193,12 @@ export default function App() {
           </button>
         </header>
 
-        <CheckinView store={store} date={date} onOpenData={() => openSubPage('data')} />
+        <CheckinView
+          store={store}
+          date={date}
+          wakingDay={wakingDay}
+          onOpenData={() => openSubPage('data')}
+        />
       </main>
 
       {menuOpen ? (

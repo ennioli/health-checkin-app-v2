@@ -40,10 +40,12 @@ export function ItemEditorDialog({
   const [limits, setLimits] = useState(() =>
     (draft.bands ?? []).map(({ min = '', max = '' }) => ({ min: String(min), max: String(max) })),
   )
-  const [effectiveFrom, setEffectiveFrom] = useState(today())
-  // What is in the date box. A date typed on a keyboard is none until its last part is in, and putting the old one
-  // back meanwhile spoils what is being typed.
-  const [dateBox, setDateBox] = useState(effectiveFrom)
+  // Until he chooses one it is today, also when the dialog stays open overnight.
+  const [chosenFrom, setChosenFrom] = useState<string | null>(null)
+  const effectiveFrom = chosenFrom ?? today()
+  // What is in the date box while he is there. A date typed on a keyboard is none until its last part is in, and
+  // putting the old one back meanwhile spoils what is being typed.
+  const [dateBox, setDateBox] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [versionId] = useState(newId)
 
@@ -84,12 +86,12 @@ export function ItemEditorDialog({
           <input
             id="eff"
             type="date"
-            value={dateBox}
+            value={dateBox ?? effectiveFrom}
             onChange={({ target: { value } }) => {
               setDateBox(value)
-              if (isValidDateKey(value)) setEffectiveFrom(value)
+              if (isValidDateKey(value)) setChosenFrom(value)
             }}
-            onBlur={() => setDateBox(effectiveFrom)}
+            onBlur={() => setDateBox(null)}
           />
           <p className="muted">
             這次修改只影響 {effectiveFrom} 起的簽到。之前的日子仍用當時的標準判定，既有結果不會被改寫。

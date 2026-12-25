@@ -23,6 +23,7 @@ function openPage(values: Record<string, number> = {}) {
     refuse: () => Promise<void>
   }> = []
   const downloads: Array<(values: Record<string, number>) => Promise<void>> = []
+  const handedOn: string[] = []
   let screen = {}
   const settled = () => new Promise<void>((done) => setTimeout(done))
 
@@ -33,11 +34,13 @@ function openPage(values: Record<string, number> = {}) {
         downloads.push((values) => (resolve(stored(values)), settled()))
       }),
     ({ records }) => (screen = Object.fromEntries(records.map((r) => [r.itemId, r.value]))),
+    (reason) => handedOn.push((reason as Error).message),
   )
   return {
     copy,
     saves,
     downloads,
+    handedOn,
     screen: () => screen,
     sent: () => saves.map((s) => s.what),
     set(item: string, value: number) {
@@ -154,7 +157,7 @@ describe('a save that fails', () => {
     expect(await Promise.all([first, second])).toEqual(['stored', 'snacks 3 refused'])
     expect(screen()).toEqual({ snacks: 2 })
     expect(sent()).toHaveLength(2)
-    expect(downloads).toHaveLength(1) // the one after the first save: nothing may take the message away
+    expect(downloads).toHaveLength(1) // the one after the first save; the message about the second asks for a reload
   })
 
   it('costs only itself: what waits behind it goes on, each with its own answer', async () => {
@@ -174,7 +177,7 @@ describe('a save that fails', () => {
     ])
     expect(screen()).toEqual({ weight: 70, bento: 4 })
     expect(sent()).toHaveLength(4)
-    expect(downloads).toHaveLength(0) // it would take the message away
+    expect(downloads).toHaveLength(0) // the message asks for a reload
 
     set('snacks', 1) // it is not stuck
     expect(sent()).toHaveLength(5)
@@ -183,14 +186,48 @@ describe('a save that fails', () => {
   })
 
   it('says nothing while a newer change to the same thing waits: that one says how it ended', async () => {
-    const { set, saves, sent, screen } = openPage()
+    const { set, saves, sent, screen, handedOn } = openPage()
     const all = [set('weight', 7), set('snacks', 1), set('weight', 70)]
     await saves[0].refuse()
+    expect(handedOn).toEqual(['weight 7 refused']) // so the message about it can go
     await saves[1].ok()
     expect(sent()).toEqual(['weight 7', 'snacks 1', 'weight 70'])
     expect(screen()).toEqual({ snacks: 1, weight: 70 })
     await saves[2].ok()
     expect(await Promise.all(all)).toEqual(['stored', 'stored', 'stored'])
+    expect(handedOn).toHaveLength(1)
+  })
+
+  it('and was sent ahead of its turn: a newer change to the same thing says how it ended as well', async () => {
+    const { copy, set, saves, screen, handedOn } = openPage()
+    const all = [set('snacks', 1), set('stretch', 2)]
+    copy.sendNow()
+    all.push(set('stretch', 3)) // the page was opened again
+    await saves[1].refuse()
+    await saves[0].ok()
+    expect(handedOn).toEqual(['stretch 2 refused'])
+    await saves[2].ok()
+    expect(await Promise.all(all)).toEqual(['stored', 'stored', 'stored'])
+    expect(screen()).toEqual({ snacks: 1, stretch: 3 })
+  })
+
+  it('and so does the newer one, which was sent ahead: only the older one is handed on', async () => {
+    const { copy, set, saves, handedOn } = openPage()
+    const all = [set('snacks', 1), set('snacks', 2)]
+    copy.sendNow() // the phone is locked
+    await saves[1].refuse()
+    await saves[0].refuse()
+    expect(await Promise.all(all)).toEqual(['snacks 2 refused', 'snacks 2 refused'])
+    expect(handedOn).toEqual(['snacks 1 refused'])
+  })
+
+  it('and nothing newer to the same thing waits: is not handed on', async () => {
+    const { set, saves, handedOn } = openPage()
+    const all = [set('weight', 7), set('snacks', 1)]
+    await saves[0].refuse()
+    await saves[1].refuse()
+    expect(await Promise.all(all)).toEqual(['weight 7 refused', 'snacks 1 refused'])
+    expect(handedOn).toEqual([])
   })
 })
 

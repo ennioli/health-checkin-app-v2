@@ -11,7 +11,6 @@ import {
   type BackupStats,
 } from '../lib/backup'
 import { today } from '../lib/dates'
-import { loadSnapshot } from '../lib/db'
 import { parseAndValidate } from '../lib/validate'
 import type { BackupFile } from '../types'
 import type { Store } from '../store'
@@ -19,13 +18,17 @@ import type { Store } from '../store'
 type Stage =
   | { kind: 'idle' }
   | { kind: 'rejected'; filename: string; errors: string[] }
-  | { kind: 'confirm'; filename: string; backup: BackupFile }
+  // `unsure`: a try got no answer, so the data may have been replaced already.
+  | { kind: 'confirm'; filename: string; backup: BackupFile; unsure?: boolean }
   | { kind: 'done'; message: string }
+
+const safetyFilename = () => backupFilename(today(), 'health-checkin-safety')
 
 export function DataPage({ store }: { store: Store }) {
   const fileRef = useRef<HTMLInputElement>(null)
   const [stage, setStage] = useState<Stage>({ kind: 'idle' })
-  const [safety, setSafety] = useState<BackupStats | null>(null) // what the safety copy he downloaded holds
+  // The safety copy he downloaded: its name in the downloads folder, and what it holds.
+  const [safety, setSafety] = useState<{ filename: string; stats: BackupStats } | null>(null)
   const [safetyConfirmed, setSafetyConfirmed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -56,8 +59,9 @@ export function DataPage({ store }: { store: Store }) {
   const downloadSafety = async () => {
     try {
       const backup = buildBackup(await store.readAgain(), new Date().toISOString())
-      downloadJSON(backupFilename(today(), 'health-checkin-safety'), serializeBackup(backup))
-      setSafety(statsFromBackup(backup))
+      const filename = safetyFilename()
+      downloadJSON(filename, serializeBackup(backup))
+      setSafety({ filename, stats: statsFromBackup(backup) })
     } catch (err) {
       setSafety(null)
       setError(`無法產生 safety backup，還原已停止：${String(err)}`)
@@ -67,14 +71,16 @@ export function DataPage({ store }: { store: Store }) {
   const doRestore = async (backup: BackupFile) => {
     setBusy(true)
     setError(null)
+    const expected = statsFromBackup(backup)
+    const landed = `已全量取代：${expected.itemCount} 個項目、${expected.dayCount} 天、${expected.recordCount} 筆紀錄。`
+    let replaced = false
     try {
-      const next = backupToSnapshot(backup)
-      await store.applyRestore(next)
+      await store.applyRestore(backupToSnapshot(backup))
+      replaced = true
 
       // Read it back and check it actually landed, rather than trusting that
       // the write "must have" worked.
-      const after = await loadSnapshot()
-      const expected = statsFromBackup(backup)
+      const after = await store.readAgain()
       if (
         after.items.length !== expected.itemCount ||
         after.records.length !== expected.recordCount
@@ -88,12 +94,16 @@ export function DataPage({ store }: { store: Store }) {
       }
 
       await store.updateSettings({ lastBackupAt: new Date().toISOString() })
-      setStage({
-        kind: 'done',
-        message: `已全量取代：${expected.itemCount} 個項目、${expected.dayCount} 天、${expected.recordCount} 筆紀錄。備份提醒週期已重新開始。`,
-      })
+      setStage({ kind: 'done', message: `${landed}備份提醒週期已重新開始。` })
     } catch (err) {
-      setError(`還原失敗，既有資料未被更動：${err instanceof Error ? err.message : String(err)}`)
+      if (replaced) {
+        setStage({ kind: 'done', message: `${landed}之後沒有重讀成功，請重新整理這一頁。` })
+      } else if (err instanceof Error && err.cause === 'no answer') {
+        setStage((now) => (now.kind === 'confirm' ? { ...now, unsure: true } : now))
+        setError('沒有收到回覆，不確定資料換掉了沒有。請重新整理這一頁，看「目前資料」再決定。')
+      } else {
+        setError(`還原失敗，既有資料未被更動：${err instanceof Error ? err.message : String(err)}`)
+      }
     } finally {
       setBusy(false)
       if (fileRef.current) fileRef.current.value = ''
@@ -178,8 +188,8 @@ export function DataPage({ store }: { store: Store }) {
                 onChange={(e) => setSafetyConfirmed(e.target.checked)}
               />
               <label htmlFor="safety-confirm">
-                我已經確認 safety backup 檔案真的存下來了（{(safety ?? currentStats).recordCount}{' '}
-                筆紀錄）。
+                我已經確認 safety backup 檔案真的存下來了：{safety?.filename ?? safetyFilename()}（
+                {(safety?.stats ?? currentStats).recordCount} 筆紀錄）。
                 <br />
                 <span className="muted">
                   瀏覽器無法替你確認檔案是否存檔成功，所以這一步只能由你來確認。
@@ -200,12 +210,13 @@ export function DataPage({ store }: { store: Store }) {
             </button>
             <button
               type="button"
+              disabled={busy}
               onClick={() => {
                 setStage({ kind: 'idle' })
                 if (fileRef.current) fileRef.current.value = ''
               }}
             >
-              取消（不更動任何資料）
+              {stage.unsure ? '關閉' : '取消（不更動任何資料）'}
             </button>
           </div>
         </div>

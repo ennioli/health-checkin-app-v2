@@ -115,6 +115,11 @@ export function readStore<T>(page: Page, name: 'itemVersions' | 'records'): Prom
   )
 }
 
+/** The check-in screen stands on this day. */
+export async function showsDay(page: Page, day: string) {
+  await expect(page.locator('.topbar')).toContainText(day.replaceAll('-', '/'))
+}
+
 /** 近一週 lives in the menu now, not on a permanent tab row. */
 export async function openWeek(page: Page) {
   await page.getByRole('button', { name: '選單' }).click()

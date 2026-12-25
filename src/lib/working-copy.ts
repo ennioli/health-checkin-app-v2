@@ -39,6 +39,8 @@ export class WorkingCopy {
     private stored: Snapshot,
     private load: () => Promise<Snapshot>,
     private show: (latest: Snapshot) => void,
+    /** A change was refused for that reason, but a newer one holds it as well, and tells how that ended. */
+    private handedOn: (reason: unknown) => void,
   ) {
     this.latest = stored
   }
@@ -113,20 +115,26 @@ export class WorkingCopy {
       this.underWay = entry
       let tell: (maker: Entry['makers'][number]) => void
       let failed = false
+      let reason: unknown
       try {
         const { after } = entry
         if (after)
-          await after.sent!.then((stored) => stored !== false && this.land(after)).catch(() => {})
+          await after.sent!.then(
+            (stored) => stored !== false && this.land(after),
+            (err) => this.handedOn(err),
+          )
         const stored = (await (entry.sent ??= entry.save())) !== false
         if (stored) this.land(entry)
         tell = ({ resolve }) => resolve(stored)
       } catch (err) {
         failed = true
+        reason = err
         tell = ({ reject }) => reject(err)
       }
       const newest = this.unsaved.get(what)!
       if (newest !== entry && failed) {
-        newest.makers.unshift(...entry.makers) // it holds this change as well, and tells how that ended
+        newest.makers.unshift(...entry.makers)
+        this.handedOn(reason)
         continue
       }
       if (newest === entry) this.unsaved.delete(what)
@@ -137,7 +145,7 @@ export class WorkingCopy {
     this.underWay = null
     this.saving = null
     // For what other devices wrote; the storage layer reports a failure itself. After a change that was not stored
-    // it would only take the message about that away.
+    // its message asks him to reload the page.
     if (allWell) this.reload().catch(() => {})
   }
 }

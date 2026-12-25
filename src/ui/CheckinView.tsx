@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import type { Category, DayOutcome, Item } from '../types'
 import { CATEGORIES, CATEGORY_LABEL, CATEGORY_SUB } from '../types'
 import { backupReminderDue } from '../lib/backup'
@@ -94,10 +94,13 @@ function useCollapse() {
 export function CheckinView({
   store,
   date,
+  wakingDay,
   onOpenData,
 }: {
   store: Store
   date: string
+  /** The day he is in, up to four in the morning (lib/dates.ts). */
+  wakingDay: string
   onOpenData: () => void
 }) {
   const todayKey = today()
@@ -184,6 +187,7 @@ export function CheckinView({
                 key={category}
                 store={store}
                 date={date}
+                wakingDay={wakingDay}
                 category={category}
                 outcomes={group}
                 carried={carried}
@@ -212,6 +216,7 @@ export function CheckinView({
 function CategoryCard({
   store,
   date,
+  wakingDay,
   category,
   outcomes,
   carried,
@@ -221,6 +226,7 @@ function CategoryCard({
 }: {
   store: Store
   date: string
+  wakingDay: string
   category: (typeof CATEGORIES)[number]
   outcomes: DayOutcome[]
   carried: Map<string, number>
@@ -236,10 +242,16 @@ function CategoryCard({
   // so a third reading of either kind joins its own group automatically.
   const grouped = ['bp', 'number'].map((t) => outcomes.filter((o) => o.item.dataType === t))
   const paired = grouped.find((g) => g.length > 1) ?? []
-  const [shownPair, setShownPair] = useState(0)
-  const at = Math.min(shownPair, Math.max(paired.length - 1, 0))
+  // A new day starts with the first of them again: 晚, where he left it last night on a page that stayed open, would
+  // take the first reading of the morning.
+  const [picked, setPicked] = useState({ on: wakingDay, pair: 0 })
+  if (date === wakingDay && picked.on !== wakingDay) setPicked({ on: wakingDay, pair: 0 })
+  const at = Math.min(picked.pair, Math.max(paired.length - 1, 0))
+  const nextAt = (at + 1) % Math.max(paired.length, 1)
+  /** What the switch named when he pressed it: the page may go on to the new day before the tap is over. */
+  const pressed = useRef<number | null>(null)
   const active = paired[at]
-  const next = paired.length > 1 ? paired[(at + 1) % paired.length] : undefined
+  const next = paired.length > 1 ? paired[nextAt] : undefined
   const nextRecorded =
     next?.record != null && next.record.value !== null && next.record.value !== ''
   // The shared field always occupies the FIRST group member's slot, and every
@@ -310,7 +322,11 @@ function CategoryCard({
             aria-label={
               nextRecorded ? `切換到 ${next.item.name}（已記錄）` : `切換到 ${next.item.name}`
             }
-            onClick={() => setShownPair((i) => (i + 1) % paired.length)}
+            onPointerDown={() => void (pressed.current = nextAt)}
+            onClick={() => {
+              setPicked({ on: wakingDay, pair: pressed.current ?? nextAt })
+              pressed.current = null
+            }}
           >
             ⇄ {next.item.name}
             {nextRecorded ? <span aria-hidden="true"> ●</span> : null}

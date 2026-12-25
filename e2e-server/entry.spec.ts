@@ -1,6 +1,19 @@
-import { expect, type Page, type Route } from '@playwright/test'
-import { dayOffset, restoreHere, restoreSeed, seedBackup, seedRecord } from '../e2e/seed'
-import { comeBackTo, field, isPicked, openOn, pick, recorded, setUp, snacks, turn } from './page'
+import { expect, type Page } from '@playwright/test'
+import { dayOffset, restoreHere, restoreSeed, seedBackup, seedRecord, showsDay } from '../e2e/seed'
+import {
+  closeMessage,
+  comeBackTo,
+  field,
+  isPicked,
+  loseTheAnswer,
+  openOn,
+  pick,
+  recorded,
+  refuseLater,
+  setUp,
+  snacks,
+  turn,
+} from './page'
 import { cannotRun, test } from './server'
 
 test.skip(cannotRun !== null, cannotRun ?? '')
@@ -176,7 +189,7 @@ test('two changes to one record reach the server in the order they were made', a
 })
 
 test.describe('a write the server refuses', () => {
-  const REFUSED = '伺服器回 500，剛才的動作沒有存到'
+  const refused = (name: string) => `伺服器回 500，「${name}」沒有存到`
 
   test('says so, and the screen goes back to what is stored', async ({ page, server }) => {
     await setUp(page)
@@ -186,19 +199,21 @@ test.describe('a write the server refuses', () => {
 
     server.refusesWith = 500
     await field(page, '晨測體重').fill('71.9')
-    await expect(page.getByRole('alert')).toContainText(REFUSED)
+    await expect(page.getByRole('alert')).toContainText(refused('晨測體重'))
     await expect(field(page, '晨測體重')).toHaveValue('70.4')
     await pick(page, '零食甜食 加一').click()
     await pick(page, '伸展：完全').click()
     await server.quiet()
     await expect(snacks(page)).toHaveText('1')
     await isPicked(page, '伸展：完全', false)
-    await expect(page.getByRole('alert')).toContainText(REFUSED)
+    await expect(page.getByRole('alert')).toContainText('伺服器回 500，「伸展」') // the newest first
 
     server.refusesWith = null
     await field(page, '晨測體重').fill('71.9')
     await server.quiet()
     await expect(field(page, '晨測體重')).toHaveValue('71.9')
+    await expect(page.getByRole('alert')).toContainText('沒有存到') // the other two are still lost
+    await closeMessage(page)
     await expect(page.getByRole('alert')).toHaveCount(0)
     expect(recorded(server.store())).toEqual({ 晨測體重: 71.9, 零食甜食: 1 })
   })
@@ -211,14 +226,14 @@ test.describe('a write the server refuses', () => {
     await server.quiet()
     server.refusesWith = 500
     await typeInto(page, '晨測體重', '7')
-    await expect(page.getByRole('alert')).toContainText(REFUSED)
+    await expect(page.getByRole('alert')).toContainText(refused('晨測體重'))
     server.refusesWith = null
     await typeInto(page, '晨測體重', '0.4')
     await server.quiet()
 
     expect(recorded(server.store())).toEqual({ 晨測體重: 70.4 })
     await expect(field(page, '晨測體重')).toHaveValue('70.4')
-    await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(page.getByRole('alert')).toHaveCount(0) // all of it is in
   })
 
   test('of a note: the words stay in the box, and are sent again when it is left', async ({
@@ -228,7 +243,7 @@ test.describe('a write the server refuses', () => {
     await openOn(page, server, seedBackup([NOTE]))
     server.refusesWith = 500
     await note(page).fill('晚餐太晚吃')
-    await expect(page.getByRole('alert')).toContainText(REFUSED)
+    await expect(page.getByRole('alert')).toContainText(refused('今日備註'))
     await expect(note(page)).toHaveValue('晚餐太晚吃')
     expect(recorded(server.store())).toEqual({})
 
@@ -260,11 +275,30 @@ test.describe('a write the server refuses', () => {
     await note(page).pressSequentially('太晚吃')
     await page.waitForTimeout(450) // it is in, and the next pause is not over yet
     expect(await note(page).inputValue()).toBe('晚餐太晚吃')
-    await expect(page.getByRole('alert')).toContainText(REFUSED)
+    await expect(page.getByRole('alert')).toContainText(refused('今日備註'))
 
     await page.waitForTimeout(700)
     await server.quiet()
     expect(recorded(server.store())).toEqual({ 今日備註: '晚餐太晚吃' })
+  })
+
+  test('of the first words of a note, with the next ones on their way: those bring them along, and nothing is called lost', async ({
+    page,
+    server,
+  }) => {
+    await openOn(page, server, seedBackup([NOTE]))
+    await server.quiet()
+    const refuse = await refuseLater(page)
+    const onItsWay = page.waitForRequest('**/api/ops')
+    await note(page).pressSequentially('晚餐')
+    await onItsWay
+    await note(page).pressSequentially('太晚吃')
+    await note(page).blur()
+    refuse()
+    await expect.poll(() => recorded(server.store())).toEqual({ 今日備註: '晚餐太晚吃' })
+    await server.quiet()
+    await expect(note(page)).toHaveValue('晚餐太晚吃')
+    await expect(page.getByRole('alert')).toHaveCount(0)
   })
 })
 
@@ -273,7 +307,7 @@ test.describe('an entry for an item that was deleted on another device', () => {
     { id: 'it-bento', name: '便當達標' },
     { id: 'it-stretch', name: '伸展' },
   ]
-  const GONE = '伺服器回 400，剛才的動作沒有存到'
+  const gone = (name: string) => `伺服器回 400，「${name}」沒有存到`
 
   for (const ms of [60, 300]) {
     test(`does not cost those made right after it, with answers after ${ms} ms`, async ({
@@ -290,14 +324,17 @@ test.describe('an entry for an item that was deleted on another device', () => {
       await server.quiet()
 
       expect(recorded(server.store())).toEqual({ 伸展: 'gold', 晨測體重: 70.4 })
-      await isPicked(page, '便當達標：完全', false)
+      const picked = page.getByRole('button', { name: '便當達標：完全', pressed: true })
+      await expect(picked).toHaveCount(0) // the whole item may be gone: a slow page has read the store again by now
       await isPicked(page, '伸展：完全')
       await expect(field(page, '晨測體重')).toHaveValue('70.4')
-      await expect(page.getByRole('alert')).toContainText(GONE)
+      await expect(page.getByRole('alert')).toContainText(gone('便當達標'))
 
-      await comeBackTo(page) // now the page shows what the other device did, and the message has done its work
+      await comeBackTo(page) // now the page shows what the other device did; the message waits for him
       await expect(pick(page, '便當達標：完全')).toHaveCount(0)
       await isPicked(page, '伸展：完全')
+      await expect(page.getByRole('alert')).toContainText(gone('便當達標'))
+      await closeMessage(page)
       await expect(page.getByRole('alert')).toHaveCount(0)
     })
   }
@@ -311,7 +348,8 @@ test.describe('an entry for an item that was deleted on another device', () => {
     await pick(page, '伸展：完全').click()
     await server.quiet()
     expect(recorded(server.store())).toEqual({ 伸展: 'gold' })
-    await expect(page.getByRole('alert')).toContainText(GONE)
+    await expect(page.getByRole('alert')).toContainText(gone('今日備註'))
+    await closeMessage(page)
 
     await comeBackTo(page) // the note's item goes from the page, and the words with it, without a second message
     await expect(note(page)).toHaveCount(0)
@@ -323,13 +361,18 @@ test.describe('an entry for an item that was deleted on another device', () => {
 test.describe('a note that was not stored, and written again on another device', () => {
   const LONGER = '晚餐太晚吃，明天七點前吃完'
   const words = (store: Parameters<typeof recorded>[0]) => recorded(store)['今日備註']
-  const fromThePhone = (text: string) => ({
+  const otherNote = (page: Page) => page.getByRole('status')
+  const putTogether = (page: Page) =>
+    page.getByRole('button', { name: '把兩段合起來' }).first().click()
+  const fromThePhone = (text: string, itemId = 'it-note') => ({
     op: 'putRecord',
-    record: seedRecord('it-note', dayOffset(0), text),
+    record: seedRecord(itemId, dayOffset(0), text),
   })
+  const [, month, day] = dayOffset(0).split('-').map(Number)
+  const DIARY = { ...NOTE, id: 'it-diary', name: '感恩日記', presetKey: undefined }
 
   test.beforeEach(async ({ page, server }) => {
-    await openOn(page, server, seedBackup([NOTE]))
+    await openOn(page, server, seedBackup([NOTE, DIARY, { id: 'it-stretch', name: '伸展' }]))
     await server.quiet()
     await page.route('**/api/**', (route) => route.abort()) // no Tailscale here
     await note(page).fill('晚餐太晚吃')
@@ -349,7 +392,7 @@ test.describe('a note that was not stored, and written again on another device',
     })
   }
 
-  test('stays as it is there when this page comes back, and is shown once the box is left', async ({
+  test('stays as it is there when this page comes back, and is shown beside his words until he puts the two together', async ({
     page,
     server,
   }) => {
@@ -367,16 +410,274 @@ test.describe('a note that was not stored, and written again on another device',
     await expect(note(page)).toHaveValue('晚餐太晚吃了')
 
     await note(page).blur()
-    await expect(note(page)).toHaveValue(LONGER)
+    await server.quiet()
+    await expect(note(page)).toHaveValue('晚餐太晚吃了')
+    await expect(otherNote(page)).toContainText('別台已經改過這則備註')
+    await expect(otherNote(page)).toContainText(LONGER)
+    expect(words(server.store())).toBe(LONGER)
+    await expect(page.getByRole('alert')).toContainText('你打的字還在那一格') // he may be elsewhere on the page
+    await expect(page.getByRole('alert')).not.toContainText('重新整理') // that would cost him his words
+
+    const both = `${LONGER}\n晚餐太晚吃了`
+    await putTogether(page)
+    await expect(note(page)).toHaveValue(both)
+    await expect(otherNote(page)).toHaveCount(0)
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    await server.quiet()
+    expect(words(server.store())).toBe(both)
 
     // From here on it is a note like any other: what is typed last is what is stored.
-    await server.quiet()
     await server.writeElsewhere(fromThePhone('七點前吃完'))
-    await note(page).pressSequentially('。')
+    await note(page).fill(`${both}。`)
     await note(page).blur()
     await server.quiet()
-    expect(words(server.store())).toBe(`${LONGER}。`)
+    expect(words(server.store())).toBe(`${both}。`)
   })
+
+  test('is all he sees when it holds his words anyway', async ({ page, server }) => {
+    await note(page).blur()
+    await page.unroute('**/api/**')
+    await comeBackTo(page)
+    await expect(note(page)).toHaveValue(LONGER)
+    await expect(otherNote(page)).toHaveCount(0)
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    expect(words(server.store())).toBe(LONGER)
+  })
+
+  test('is not written over when it is changed there once more before he puts the two together', async ({
+    page,
+    server,
+  }) => {
+    await page.unroute('**/api/**')
+    await note(page).fill('明天早點睡')
+    await note(page).blur()
+    await expect(otherNote(page)).toContainText(LONGER)
+    await server.quiet()
+    await server.writeElsewhere(fromThePhone('明天去游泳'))
+    await putTogether(page)
+    await expect(otherNote(page)).toContainText('明天去游泳')
+    await expect(note(page)).toHaveValue(`${LONGER}\n明天早點睡`)
+    expect(words(server.store())).toBe('明天去游泳')
+    await putTogether(page)
+    await server.quiet()
+    expect(words(server.store())).toBe(`明天去游泳\n${LONGER}\n明天早點睡`)
+  })
+
+  test('and his words are both there again after a look at another day', async ({
+    page,
+    server,
+  }) => {
+    await page.unroute('**/api/**')
+    await note(page).fill('明天早點睡')
+    await note(page).blur()
+    await expect(otherNote(page)).toContainText(LONGER)
+    await pick(page, '前一天').click()
+    await expect(note(page)).toHaveValue('')
+    await expect(otherNote(page)).toHaveCount(0)
+    await pick(page, '後一天').click()
+    await expect(note(page)).toHaveValue('明天早點睡')
+    await expect(otherNote(page)).toContainText(LONGER)
+    await putTogether(page)
+    await server.quiet()
+    expect(words(server.store())).toBe(`${LONGER}\n明天早點睡`)
+  })
+
+  test('keeps his words from getting lost while he looks at another day: the message says where they are, and does not ask for a reload', async ({
+    page,
+    server,
+  }) => {
+    await note(page).fill('明天早點睡')
+    await pick(page, '前一天').click()
+    await page.unroute('**/api/**')
+    const alert = page.getByRole('alert')
+    // They go out again whenever he comes back to the page, though not while they are still on their way.
+    await expect(async () => {
+      await comeBackTo(page)
+      const there = `別台已經改過 ${month}/${day} 的「今日備註」`
+      await expect(alert).toContainText(there, { timeout: 1000 })
+    }).toPass()
+    await expect(alert).not.toContainText('重新整理')
+    await server.quiet()
+    await pick(page, '後一天').click()
+    await expect(alert).toContainText('別台已經改過「今日備註」')
+    await expect(note(page)).toHaveValue('明天早點睡')
+    await expect(otherNote(page)).toContainText(LONGER)
+    await putTogether(page)
+    await expect(alert).toHaveCount(0)
+    await server.quiet()
+    expect(words(server.store())).toBe(`${LONGER}\n明天早點睡`)
+  })
+
+  test('is news to him when he has closed the message that his words were not stored: another entry that is lost does not ask him to reload', async ({
+    page,
+    server,
+  }) => {
+    const alert = page.getByRole('alert')
+    await note(page).fill('明天早點睡')
+    await pick(page, '前一天').click()
+    await expect(alert).toContainText(`${month}/${day} 的「今日備註」沒有存到`)
+    await closeMessage(page)
+    await page.unroute('**/api/**')
+    const there = `別台已經改過 ${month}/${day} 的「今日備註」`
+    await expect(async () => {
+      await comeBackTo(page)
+      await expect(alert).toContainText(there, { timeout: 1000 })
+    }).toPass({ timeout: 15_000 })
+    server.refusesWith = 500
+    await pick(page, '伸展：完全').click()
+    await expect(alert).toContainText('另有 1 筆沒有存到')
+    await expect(alert).toContainText(there)
+    await expect(alert).not.toContainText('重新整理')
+  })
+
+  test('comes first when something else is lost after it, until he has put the two together', async ({
+    page,
+    server,
+  }) => {
+    await page.unroute('**/api/**')
+    await note(page).fill('明天早點睡')
+    await note(page).blur()
+    await expect(otherNote(page)).toContainText(LONGER)
+    await server.quiet()
+    server.refusesWith = 500
+    await pick(page, '伸展：完全').click()
+    const alert = page.getByRole('alert')
+    await expect(alert).toContainText('另有 1 筆沒有存到')
+    await expect(alert).toContainText('別台已經改過「今日備註」')
+    await expect(alert).not.toContainText('重新整理')
+    server.refusesWith = null
+    await putTogether(page)
+    await expect(alert).toContainText('伺服器回 500，「伸展」沒有存到；重新整理後再做一次。')
+  })
+
+  test('and a second one as well: the message goes on until both are put together', async ({
+    page,
+    server,
+  }) => {
+    const diary = page.getByRole('textbox', { name: '感恩日記' })
+    await note(page).fill('明天早點睡')
+    await diary.fill('晚風')
+    await diary.blur()
+    await expect(page.getByRole('alert')).toContainText('「感恩日記」')
+    await server.writeElsewhere(fromThePhone('家人', 'it-diary'))
+    await page.unroute('**/api/**')
+    await comeBackTo(page)
+    await expect(otherNote(page)).toHaveCount(2)
+    for (const left of [1, 0]) {
+      await putTogether(page)
+      await expect(otherNote(page)).toHaveCount(left)
+      await server.quiet()
+      if (left === 1) {
+        await expect(page.getByRole('alert')).toContainText(
+          /別台已經改過「.*」，你打的字還在那一格/,
+        )
+        await expect(page.getByRole('alert')).not.toContainText('重新整理')
+      }
+    }
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    expect(recorded(server.store())).toEqual({
+      今日備註: `${LONGER}\n明天早點睡`,
+      感恩日記: '家人\n晚風',
+    })
+  })
+
+  test('makes his words wait: while he looks at another day they are not sent over and over', async ({
+    page,
+    server,
+  }) => {
+    await page.unroute('**/api/**')
+    await note(page).fill('明天早點睡')
+    await pick(page, '前一天').click() // they go out once more, and give way
+    await server.quiet()
+    const writes: string[] = []
+    page.on('request', (request) => request.method() === 'POST' && writes.push(request.url()))
+    await comeBackTo(page)
+    await server.quiet()
+    expect(writes).toEqual([])
+    await pick(page, '後一天').click()
+    await expect(note(page)).toHaveValue('明天早點睡')
+    await expect(otherNote(page)).toContainText(LONGER)
+    expect(words(server.store())).toBe(LONGER)
+  })
+})
+
+test('a note that was not stored is there again after a look at another day, and goes in by itself', async ({
+  page,
+  server,
+}) => {
+  await openOn(page, server, seedBackup([NOTE]))
+  await server.quiet()
+  await page.route('**/api/**', (route) => route.abort())
+  await note(page).fill('晚餐太晚吃')
+  await note(page).blur()
+  await expect(page.getByRole('alert')).toContainText('沒有存到')
+  await pick(page, '前一天').click()
+  await expect(note(page)).toHaveValue('')
+  await page.unroute('**/api/**')
+  await pick(page, '後一天').click()
+  await expect(note(page)).toHaveValue('晚餐太晚吃')
+  await expect.poll(() => recorded(server.store())).toEqual({ 今日備註: '晚餐太晚吃' })
+  await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+test('a note that was not stored in the evening goes in under its own day the next morning', async ({
+  page,
+  server,
+}) => {
+  const [evening, morning] = [dayOffset(1), dayOffset(0)]
+  await page.clock.install({ time: new Date(`${evening}T22:00:00`) })
+  await openOn(page, server, seedBackup([NOTE]))
+  await server.quiet()
+  await page.route('**/api/**', (route) => route.abort())
+  await note(page).fill('晚餐太晚吃')
+  await expect(page.getByRole('alert')).toContainText('沒有存到')
+  await page.unroute('**/api/**')
+  await page.clock.setSystemTime(new Date(`${morning}T08:00:00`))
+  await comeBackTo(page) // and with that the page goes on to the new day
+  await showsDay(page, morning)
+  await expect(note(page)).toHaveValue('')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await server.quiet()
+  const { records } = server.store()
+  expect(Object.values(records).map(({ key, value }) => [key, value])).toEqual([
+    [`${evening}|it-note`, '晚餐太晚吃'],
+  ])
+})
+
+test('a note that waits to be put together overnight: in the morning the message says that it is the one of the day before', async ({
+  page,
+  server,
+}) => {
+  const [evening, morning] = [dayOffset(1), dayOffset(0)]
+  const [, month, day] = evening.split('-').map(Number)
+  await page.clock.install({ time: new Date(`${evening}T22:00:00`) })
+  await openOn(page, server, seedBackup([NOTE]))
+  await server.quiet()
+  await page.route('**/api/**', (route) => route.abort())
+  await note(page).fill('晚餐太晚吃')
+  const alert = page.getByRole('alert')
+  await expect(alert).toContainText('沒有存到')
+  await server.writeElsewhere({
+    op: 'putRecord',
+    record: seedRecord('it-note', evening, '去游泳'),
+  })
+  await page.unroute('**/api/**')
+  await note(page).blur()
+  await expect(alert).toContainText('別台已經改過「今日備註」')
+
+  await page.clock.setSystemTime(new Date(`${morning}T08:00:00`))
+  await comeBackTo(page)
+  await showsDay(page, morning)
+  await expect(note(page)).toHaveValue('') // 「那一格」 is not this one
+  await expect(alert).toContainText(`別台已經改過 ${month}/${day} 的「今日備註」`)
+  await expect(alert).not.toContainText('重新整理')
+  await pick(page, '前一天').click()
+  await expect(alert).toContainText('別台已經改過「今日備註」')
+  await expect(note(page)).toHaveValue('晚餐太晚吃')
+  await page.getByRole('button', { name: '把兩段合起來' }).click()
+  await expect(alert).toHaveCount(0)
+  await server.quiet()
+  expect(recorded(server.store())).toEqual({ 今日備註: '去游泳\n晚餐太晚吃' })
 })
 
 test('a note that was not stored goes in when the page is closed, if nobody wrote it since', async ({
@@ -637,11 +938,7 @@ test.describe('his own words, sent in more than one go, are not taken for a newe
     test(`stored, but the answer is lost, and he ${what}`, async ({ page, server }) => {
       await openOn(page, server, seedBackup([NOTE]))
       await server.quiet()
-      const loseTheAnswer = async (route: Route) => {
-        await route.fetch()
-        await route.abort()
-      }
-      await page.route('**/api/ops', loseTheAnswer, { times: 1 })
+      await loseTheAnswer(page)
       await note(page).pressSequentially('晚餐太晚吃')
       await expect(page.getByRole('alert')).toContainText('沒有存到')
       expect(recorded(server.store())).toEqual({ 今日備註: '晚餐太晚吃' })

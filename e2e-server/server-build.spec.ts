@@ -1,6 +1,16 @@
 import { expect } from '@playwright/test'
 import { restoreSeed, seedBackup, seedRecord, dayOffset } from '../e2e/seed'
-import { comeBackTo, isPicked, open, openOn, pick, recorded, setUp, snacks } from './page'
+import {
+  closeMessage,
+  comeBackTo,
+  isPicked,
+  open,
+  openOn,
+  pick,
+  recorded,
+  setUp,
+  snacks,
+} from './page'
 import { cannotRun, test } from './server'
 
 test.skip(cannotRun !== null, cannotRun ?? '')
@@ -12,6 +22,7 @@ test('a few check-ins are there after a reload, kept by the server and not by th
   await setUp(page)
   await pick(page, '伸展：完全').click()
   await isPicked(page, '伸展：完全')
+  await server.quiet() // a `fill` right after a tap can come too early for Safari
   const weight = page.getByRole('spinbutton', { name: '晨測體重' })
   const systolic = page.getByRole('spinbutton', { name: '早 收縮壓' })
   await weight.fill('70.4')
@@ -88,6 +99,7 @@ test('a check-in while the server is down says so, and is not shown as done', as
   await server.start()
   await pick(page, '伸展：完全').click()
   await isPicked(page, '伸展：完全')
+  await closeMessage(page)
   await expect(page.getByRole('alert')).toHaveCount(0)
   expect(recorded(server.store())).toEqual({ 伸展: 'gold' })
 })

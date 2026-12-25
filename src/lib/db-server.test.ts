@@ -2,21 +2,34 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 import * as pagesLayer from './db'
 import type { Snapshot } from './db'
 import { makeItem, makeRecord, makeVersion } from '../test/fixtures'
-import { DEFAULT_SETTINGS } from '../types'
+import { DEFAULT_SETTINGS, type Item } from '../types'
 
 /** db.ts without the parts that are about IndexedDB itself: what both layers must offer. */
 const INDEXED_DB_ONLY = ['DB_NAME', 'DB_VERSION', 'getDB', 'resetDBHandle'] as const
 type Layer = Omit<typeof pagesLayer, (typeof INDEXED_DB_ONLY)[number]>
 
-/** As much of a page as the layer touches: its one message element and the visibility event. */
-class PageElement {
+const LINE_PX = 20
+/** As much of a page as the layer touches: its one message, with a button to close it, and the visibility event. */
+class PageElement extends EventTarget {
   id = ''
   className = ''
   textContent: string | null = null
   role = ''
-  constructor(private page: Page) {}
+  children: PageElement[] = []
+  constructor(private page: Page) {
+    super()
+  }
+  get firstElementChild() {
+    return this.children[0]
+  }
+  get offsetHeight() {
+    return LINE_PX * Math.ceil((this.textContent ?? '').length / this.page.lettersPerLine)
+  }
   setAttribute(name: string, value: string) {
     if (name === 'role') this.role = value
+  }
+  append(...children: PageElement[]) {
+    this.children.push(...children)
   }
   remove() {
     this.page.elements = this.page.elements.filter((el) => el !== this)
@@ -24,6 +37,7 @@ class PageElement {
 }
 class Page extends EventTarget {
   visibilityState = 'visible'
+  lettersPerLine = 1000
   elements: PageElement[] = []
   body = { prepend: (el: PageElement) => void this.elements.unshift(el) }
   createElement() {
@@ -54,7 +68,13 @@ const refuses = (status: number) => void replies.push({ status, body: { error: '
 const isUnreachable = () => void replies.push('unreachable')
 const isSilent = () => void replies.push('silence')
 const breaksOff = () => void replies.push('breaks off')
-const messages = () => page.elements.map((el) => el.textContent)
+const messages = () => page.elements.map((el) => el.firstElementChild.textContent)
+const closeMessage = () => page.elements[0].children[1].dispatchEvent(new Event('click'))
+/** What a note's box tells about its words (ui/controls.tsx). */
+const boxTells = (what: 'clash' | 'settled', { key } = words) =>
+  tab.dispatchEvent(new CustomEvent(`checkin:${what}`, { detail: key }))
+/** The check-in screen stands on that day from now on (App.tsx). */
+const turnsTo = (day: string) => tab.dispatchEvent(new CustomEvent('checkin:day', { detail: day }))
 
 async function turnTo(state: 'visible' | 'hidden') {
   page.visibilityState = state
@@ -64,8 +84,9 @@ async function turnTo(state: 'visible' | 'hidden') {
 }
 const settled = () => new Promise((done) => setTimeout(done))
 
-const loaded = async (rev: number) => {
-  answers({ rev, items: [], versions: [], records: [], settings: null })
+const EMPTY = { items: [], versions: [], records: [], settings: null }
+const loaded = async (rev: number, data: Partial<Snapshot> = {}) => {
+  answers({ rev, ...EMPTY, ...data })
   await layer.loadSnapshot()
   requests = []
 }
@@ -81,6 +102,13 @@ beforeEach(async () => {
   vi.stubEnv('BASE_URL', '/') // vite.config.ts serves the server build from the root of its origin
   vi.stubGlobal('document', page)
   vi.stubGlobal('window', tab)
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+    },
+  )
+  vi.stubGlobal('getComputedStyle', () => ({ lineHeight: `${LINE_PX}px` }))
   vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
     requests.push({ url, init })
     const reply = replies.shift() ?? 'unreachable'
@@ -111,6 +139,12 @@ const item2 = makeItem({ name: '起床時間' })
 const version2 = makeVersion(item2.id)
 const record = makeRecord(item.id, '2026-02-10', '23:10', { versionId: version.id })
 const settings = { ...DEFAULT_SETTINGS, onboarded: true }
+const note = makeItem({ name: '今日備註', dataType: 'text' })
+const words = makeRecord(note.id, record.date, '晚餐太晚吃')
+const pairs = [
+  { item, version },
+  { item: item2, version: version2 },
+]
 
 it('offers what the app takes from db.ts, under the same names', () => {
   const wanted = Object.keys(pagesLayer).filter(
@@ -162,11 +196,6 @@ it('a download that breaks off half way ends in the message', async () => {
 
 describe('writing and deleting', () => {
   const next: Snapshot = { items: [item], versions: [version], records: [record], settings }
-  const pairs = [
-    { item, version },
-    { item: item2, version: version2 },
-  ]
-
   it.each<[keyof Layer, () => Promise<unknown>, unknown[]]>([
     ['putItem', () => layer.putItem(item), [{ op: 'putItem', item }]],
     ['putVersion', () => layer.putVersion(version), [{ op: 'putVersion', version }]],
@@ -290,6 +319,19 @@ describe('a write that did not land', () => {
     timeout.mockRestore()
   })
 
+  it('a full replace whose answer broke off: may be in all the same, and does not say it was not saved', async () => {
+    breaksOff()
+    const next = { items: [], versions: [], records: [record], settings }
+    await expect(layer.replaceAll(next)).rejects.toThrow('連不上 Mac Studio')
+
+    expect(messages()).toEqual([expect.stringContaining('不確定資料換掉了沒有')])
+    expect(messages()).toEqual([expect.not.stringContaining('沒有存到')])
+
+    answers({ ok: true, rev: 8 })
+    await layer.replaceAll(next) // now it is sure
+    expect(messages()).toEqual([])
+  })
+
   it('keeps its message when a download asked for before it comes in afterwards', async () => {
     let arrive = () => {}
     const later = new Promise<void>((done) => (arrive = done))
@@ -301,11 +343,11 @@ describe('a write that did not land', () => {
     await download
     expect(messages()).toEqual([expect.stringContaining('500')])
 
-    await loaded(7) // one asked for after it: the server is well again
-    expect(messages()).toEqual([])
+    await loaded(7) // nor does one asked for after it take the message away
+    expect(messages()).toEqual([expect.stringContaining('500')])
   })
 
-  it('shows one message at a time, until the store is read again: another entry that lands does not take it away', async () => {
+  it('shows one message at a time, until he closes it: neither another entry that lands nor a download takes it away', async () => {
     isUnreachable()
     await expect(layer.putRecord(record)).rejects.toThrow()
     refuses(500)
@@ -316,6 +358,349 @@ describe('a write that did not land', () => {
     await layer.putRecord(record)
     expect(messages()).toEqual([expect.stringContaining('500')])
     await loaded(8)
+    expect(messages()).toEqual([expect.stringContaining('500')])
+    closeMessage()
+    expect(messages()).toEqual([])
+  })
+
+  it('is stored after all when a note goes out again by itself: that takes its message away, and no other', async () => {
+    refuses(500)
+    await expect(layer.putRecord(record)).rejects.toThrow('500')
+    answers({ ok: true, rev: 8, skipped: 0 })
+    await layer.putRecord(record, [null, '23:10'])
+    expect(messages()).toEqual([])
+
+    refuses(500)
+    await expect(layer.putRecord(record)).rejects.toThrow('500')
+    refuses(500)
+    await expect(layer.saveSettings(settings)).rejects.toThrow('500')
+    answers({ ok: true, rev: 9, skipped: 0 })
+    await layer.putRecord(record, [null, '23:10'])
+    expect(messages()).toEqual([expect.stringContaining('500')])
+  })
+
+  it('names it: the item by its own name, or what else it was', async () => {
+    const morning = makeItem({ name: '早', dataType: 'bp' })
+    await loaded(7, { items: [item, item2, morning] })
+    const snoozed = { ...settings, suggestionSnoozedUntil: { [item.id]: '2026-02-17' } }
+    for (const [write, name] of [
+      [() => layer.putRecord(record), '「上床時間」'],
+      [() => layer.deleteRecord(record.key), '「上床時間」'],
+      [() => layer.putRecord(makeRecord(morning.id, record.date, '120/80')), '血壓「早」'],
+      [() => layer.putItemWithVersion(note, version), '新增的「今日備註」'],
+      [() => layer.putItemsWithVersions([{ item: note, version }]), '新增的「今日備註」'],
+      [() => layer.putItemsWithVersions(pairs), '新增的 2 個項目'],
+      [() => layer.putVersion(version2), '「起床時間」的新標準'],
+      [() => layer.deleteItemCascade(item2.id), '「起床時間」的刪除'],
+      [() => layer.putDefinitions([item], []), '項目的更新'],
+      [() => layer.saveSettings(settings), '設定'],
+      [() => layer.saveSettings(snoozed), '「維持現狀」'],
+      [() => layer.saveSettings({ ...settings, lastBackupAt: '2026-02-10' }), '備份時間'],
+      [() => layer.replaceAll({ ...EMPTY, settings }), '還原'],
+    ] satisfies Array<[() => Promise<unknown>, string]>) {
+      turnsTo(record.date)
+      refuses(500)
+      await expect(write()).rejects.toThrow('500')
+      expect(messages()).toEqual([`伺服器回 500，${name}沒有存到；重新整理後再做一次。`])
+      closeMessage()
+    }
+  })
+
+  it('says for which day while another one is on the screen', async () => {
+    await loaded(7, { items: [item] })
+    turnsTo('2026-02-11')
+    refuses(500)
+    await expect(layer.putRecord(record)).rejects.toThrow()
+    expect(messages()).toEqual([expect.stringContaining('，2/10 的「上床時間」沒有存到')])
+    turnsTo(record.date)
+    expect(messages()).toEqual([expect.stringContaining('，「上床時間」沒有存到')])
+  })
+
+  it('names the others as well, or says how many there are where that takes more than two lines', async () => {
+    await loaded(7, { items: [item, item2] })
+    turnsTo(record.date)
+    const lose = async (lost: Item) => {
+      refuses(500)
+      await expect(layer.putRecord(makeRecord(lost.id, record.date, '23:10'))).rejects.toThrow()
+    }
+    await lose(item)
+    await lose(item2)
+    expect(messages()).toEqual([expect.stringContaining('，「起床時間」、「上床時間」沒有存到')])
+    page.lettersPerLine = 18
+    await lose(item)
+    expect(messages()).toEqual([expect.stringContaining('，「上床時間」等 2 筆沒有存到')])
+  })
+
+  const missing = { ...DEFAULT_SETTINGS, suggestionSnoozedUntil: { [item.id]: '2026-02-17' } }
+  /** What was sent, and the store with it and without it. */
+  const sent: Array<[string, () => Promise<unknown>, Partial<Snapshot>, Partial<Snapshot>]> = [
+    [
+      'a check-in',
+      () => layer.putRecord(record),
+      { records: [record] },
+      { records: [{ ...record, updatedAt: '2026-02-10T08:00:00.000Z' }] },
+    ],
+    ['one that is taken back', () => layer.deleteRecord(record.key), {}, { records: [record] }],
+    [
+      'a new item',
+      () => layer.putItemWithVersion(item, version),
+      { items: [item], versions: [version] },
+      { items: [item2], versions: [version2] },
+    ],
+    [
+      'a new standard',
+      () => layer.putVersion(version),
+      { versions: [version2, version] },
+      { versions: [version2] },
+    ],
+    [
+      'an item that is changed',
+      () => layer.putDefinitions([{ ...item, dataType: 'choice' }], []),
+      { items: [{ ...item, dataType: 'choice' }] },
+      { items: [item] },
+    ],
+    [
+      'an item that is deleted',
+      () => layer.deleteItemCascade(item.id),
+      { items: [item2] },
+      { items: [item, item2] },
+    ],
+    [
+      'a setting',
+      () => layer.saveSettings(missing),
+      // checkin_server.py hands a stored setting back with its names in another order
+      { settings: Object.fromEntries(Object.entries(missing).reverse()) as typeof missing },
+      { settings: DEFAULT_SETTINGS },
+    ],
+  ]
+  it.each(sent)(
+    'is %s that was stored all the same, with only its answer lost: the message goes as soon as a download shows that',
+    async (_, write, withIt, without) => {
+      isUnreachable()
+      await expect(write()).rejects.toThrow('連不上')
+      await loaded(7, without)
+      expect(messages()).toEqual([expect.stringContaining('沒有存到')])
+      await loaded(8, withIt)
+      expect(messages()).toEqual([])
+    },
+  )
+
+  it('is one of two, and only the other was stored: goes on about this one', async () => {
+    await loaded(7, { items: [item, item2] })
+    const other = makeRecord(item2.id, record.date, '07:30')
+    for (const lost of [record, other]) {
+      isUnreachable()
+      await expect(layer.putRecord(lost)).rejects.toThrow('連不上')
+    }
+    await loaded(8, { items: [item, item2], records: [other] })
+    expect(messages()).toEqual([expect.stringMatching(/「上床時間」沒有存到/)])
+    expect(messages()).toEqual([expect.not.stringContaining('起床時間')])
+  })
+
+  it('is one that is taken back: a store from before that says nothing about it', async () => {
+    let arrive = () => {}
+    answers({ rev: 7, ...EMPTY }, new Promise<void>((done) => (arrive = done)))
+    isUnreachable()
+    const download = layer.loadSnapshot()
+    await expect(layer.deleteRecord(record.key)).rejects.toThrow('連不上')
+    arrive()
+    await download
+    expect(messages()).toEqual([expect.stringContaining('沒有存到')])
+  })
+
+  it('was stored, and a download has shown that by the time the page gives up on the answer: is not lost', async () => {
+    const limit = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(limit.signal)
+    isSilent()
+    const write = layer.putRecord(record)
+    await loaded(8, { records: [record] })
+    limit.abort()
+    expect(await write).toBe(true)
+    expect(messages()).toEqual([])
+    timeout.mockRestore()
+  })
+
+  it('is a note that gave way to one from another device: says where his words are, not to reload, which would cost him those', async () => {
+    await loaded(7, { items: [note] })
+    turnsTo(words.date)
+    refuses(500)
+    await expect(layer.putRecord(words)).rejects.toThrow('500')
+    expect(messages()).toEqual(['伺服器回 500，「今日備註」沒有存到；你打的字還在那一格。'])
+    answers({ ok: true, rev: 9, skipped: 1 })
+    expect(await layer.putRecord(words, null)).toBe(false)
+
+    boxTells('clash')
+    const CLASH = '別台已經改過「今日備註」，你打的字還在那一格，請把兩段合起來。'
+    expect(messages()).toEqual([CLASH])
+    turnsTo('2026-02-11') // 「那一格」 on the screen is another one now
+    expect(messages()).toEqual([CLASH.replace('「', ' 2/10 的「')])
+    boxTells('settled')
+    expect(messages()).toEqual([])
+  })
+
+  it('is such a note and something else: the note comes first, whatever is lost after it; then it asks him to do the other again', async () => {
+    await loaded(7, { items: [item, note] })
+    turnsTo(words.date)
+    refuses(500)
+    await expect(layer.putRecord(words)).rejects.toThrow('500')
+    boxTells('clash')
+    for (const failing of [() => refuses(500), isUnreachable]) {
+      failing()
+      await expect(layer.putRecord(record)).rejects.toThrow()
+      expect(messages()).toEqual(['別台已經改過「今日備註」，請把兩段合起來；另有 1 筆沒有存到。'])
+    }
+    boxTells('settled')
+    expect(messages()).toEqual([expect.stringMatching(/連不上.*「上床時間」沒有存到/)])
+  })
+
+  it('is one of two such notes: once it is put together, the other one follows', async () => {
+    const diary = makeItem({ name: '感恩日記', dataType: 'text' })
+    const thanks = makeRecord(diary.id, words.date, '晚風')
+    await loaded(7, { items: [note, diary] })
+    turnsTo(words.date)
+    for (const lost of [words, thanks]) {
+      refuses(500)
+      await expect(layer.putRecord(lost)).rejects.toThrow('500')
+      boxTells('clash', lost)
+    }
+    boxTells('settled', thanks)
+    expect(messages()).toEqual([expect.stringMatching(/別台已經改過「今日備註」.*合起來/)])
+    boxTells('settled', words)
+    expect(messages()).toEqual([])
+  })
+
+  it('is such a note, put together, and that could not be stored either: there is no other note any more', async () => {
+    await loaded(7, { items: [note] })
+    turnsTo(words.date)
+    refuses(500)
+    await expect(layer.putRecord(words)).rejects.toThrow('500')
+    boxTells('clash')
+    isUnreachable()
+    await expect(layer.putRecord(words, '七點前吃完')).rejects.toThrow('連不上')
+    expect(messages()).toEqual([expect.stringMatching(/連不上.*「今日備註」沒有存到/)])
+  })
+
+  it('is such a note, and he has closed the message about that: does not bring it back', async () => {
+    await loaded(7, { items: [note] })
+    refuses(500)
+    await expect(layer.putRecord(words)).rejects.toThrow('500')
+    boxTells('clash')
+    closeMessage()
+    boxTells('clash') // the box is on the screen again
+    expect(messages()).toEqual([])
+  })
+
+  it('is such a note, but the message he has closed said only that it was not stored: this one is news', async () => {
+    await loaded(7, { items: [note] })
+    turnsTo(words.date)
+    for (let i = 0; i < 2; i++) {
+      refuses(500)
+      await expect(layer.putRecord(words)).rejects.toThrow('500')
+      closeMessage()
+      boxTells('clash')
+      expect(messages()).toEqual([expect.stringMatching(/別台已經改過「今日備註」.*合起來/)])
+      closeMessage()
+      boxTells('clash')
+      expect(messages()).toEqual([])
+    }
+  })
+
+  it.each(['was not stored', 'was written on another device since'])(
+    'comes after a note that %s, and he has closed the message about that: does not ask him to reload while his words wait in the box',
+    async (how) => {
+      await loaded(7, { items: [item, note] })
+      turnsTo(words.date)
+      const loses = async (lost: typeof record) => {
+        refuses(500)
+        await expect(layer.putRecord(lost)).rejects.toThrow('500')
+      }
+      await loses(words)
+      if (how !== 'was not stored') boxTells('clash')
+      closeMessage()
+      await loses(record)
+      expect(messages()).toEqual(['伺服器回 500，「上床時間」沒有存到；再做一次。'])
+      boxTells('settled')
+      await loses(record)
+      expect(messages()).toEqual([expect.stringContaining('重新整理後再做一次')])
+    },
+  )
+
+  describe('and one for the same thing before it as well', () => {
+    /** The reasons they were refused with, in that order. */
+    const loseBoth = async () => {
+      const reasons: unknown[] = []
+      for (const value of ['23:10', '23:20']) {
+        refuses(500)
+        await layer.putRecord({ ...record, value }).catch((reason) => reasons.push(reason))
+      }
+      return reasons
+    }
+    const settles = (detail: unknown) =>
+      tab.dispatchEvent(new CustomEvent('checkin:settled', { detail }))
+
+    beforeEach(async () => {
+      await loaded(7, { items: [item] })
+      turnsTo(record.date)
+    })
+
+    it('a newer change holds one of them: the message is still about the other', async () => {
+      for (const which of [0, 1]) {
+        const reasons = await loseBoth()
+        settles(reasons[which])
+        expect(messages()).toEqual(['伺服器回 500，「上床時間」沒有存到；重新整理後再做一次。'])
+        settles(reasons[1 - which])
+        expect(messages()).toEqual([])
+      }
+    })
+
+    it('counts as one, and goes with what is said about that thing as a whole', async () => {
+      await loseBoth()
+      expect(messages()).toEqual([expect.not.stringContaining('筆')])
+      settles(record.key)
+      expect(messages()).toEqual([])
+    })
+  })
+
+  it('is such a note, sent once more by a newer change that gave way: says so as well', async () => {
+    await loaded(7, { items: [note] })
+    refuses(500)
+    await expect(layer.putRecord(words)).rejects.toThrow('500')
+    boxTells('settled') // the newer one holds those words
+    boxTells('clash')
+    expect(messages()).toEqual([expect.stringMatching(/別台已經改過.*「今日備註」.*合起來/)])
+    const theirs = makeRecord(note.id, words.date, '去游泳')
+    await loaded(8, { items: [note], records: [theirs] })
+    expect(messages()).toHaveLength(1)
+  })
+
+  it('is such a note, and then its item is deleted there as well: the message goes, and the box with it', async () => {
+    await loaded(7, { items: [note] })
+    let arrive = () => {}
+    answers({ rev: 8, ...EMPTY }, new Promise<void>((done) => (arrive = done)))
+    const download = layer.loadSnapshot()
+    boxTells('clash')
+    expect(messages()).toHaveLength(1)
+    arrive()
+    await download
+    expect(messages()).toEqual([])
+  })
+
+  it('is a note whose item was deleted on another device: there is no other note either', async () => {
+    await loaded(7, { items: [note] })
+    refuses(500)
+    await expect(layer.putRecord(words)).rejects.toThrow('500')
+    await loaded(8)
+    boxTells('clash')
+    expect(messages()).toEqual([expect.stringMatching(/500.*「今日備註」沒有存到/)])
+  })
+
+  it('is such a note, and he has closed the message: its words, sent once more, do not make another', async () => {
+    await loaded(7, { items: [note] })
+    refuses(400)
+    await expect(layer.putRecord(words)).rejects.toThrow('400')
+    closeMessage()
+    await loaded(8)
+    boxTells('clash')
     expect(messages()).toEqual([])
   })
 
@@ -327,6 +712,55 @@ describe('a write that did not land', () => {
     answers({ ok: true, rev: 7 })
     await turnTo('visible')
     expect(stale).not.toHaveBeenCalled()
+  })
+})
+
+describe('a download that fails', () => {
+  it('after an entry that is stored: says that it is, whatever the reason, until the store is read again', async () => {
+    await loaded(7)
+    answers({ ok: true, rev: 8 })
+    await layer.putRecord(record)
+    for (const failing of [isUnreachable, () => refuses(502)]) {
+      failing()
+      await expect(layer.loadSnapshot()).rejects.toThrow()
+      expect(messages()).toEqual(['已存，畫面稍後更新。'])
+    }
+    await loaded(8)
+    expect(messages()).toEqual([])
+
+    isUnreachable() // that entry has been read back: from here on it is about the connection only
+    await expect(layer.loadSnapshot()).rejects.toThrow()
+    expect(messages()).toEqual([expect.stringContaining('連不上 Mac Studio')])
+  })
+
+  it('says that it is stored also when one asked for before that entry comes in later', async () => {
+    let arrive = () => {}
+    const later = new Promise<void>((done) => (arrive = done))
+    answers({ rev: 7, items: [], versions: [], records: [], settings: null }, later)
+    answers({ ok: true, rev: 8 })
+    isUnreachable()
+    const download = layer.loadSnapshot()
+    await layer.putRecord(record)
+    await expect(layer.loadSnapshot()).rejects.toThrow()
+    arrive()
+    await download
+    expect(messages()).toEqual(['已存，畫面稍後更新。'])
+  })
+
+  it('with nothing entered before it: does not speak of an entry that was lost', async () => {
+    for (const failing of [isUnreachable, () => refuses(500)]) {
+      failing()
+      await expect(layer.loadSnapshot()).rejects.toThrow()
+      expect(messages()).toEqual([expect.not.stringContaining('沒有存到')])
+    }
+  })
+
+  it('leaves a message about a lost entry where it is', async () => {
+    refuses(500)
+    await expect(layer.putRecord(record)).rejects.toThrow('500')
+    isUnreachable()
+    await expect(layer.loadSnapshot()).rejects.toThrow()
+    expect(messages()).toEqual([expect.stringMatching(/500.*沒有存到/)])
   })
 })
 
@@ -454,12 +888,59 @@ describe('a check on coming back that fails', () => {
     expect(requests).toHaveLength(4)
   })
 
+  it('without an answer to an entry: looks by itself whether that is in', async () => {
+    breaksOff()
+    await expect(layer.putRecord(record)).rejects.toThrow('連不上')
+    expect(messages()).toEqual([expect.stringContaining('沒有存到')])
+    answers({ ok: true, rev: 8 })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(stale).toHaveBeenCalledTimes(1)
+    replies.push({ status: 200, body: { rev: 8, ...EMPTY, records: [record] } })
+    await layer.loadSnapshot() // what store.ts does about it
+    expect(messages()).toEqual([])
+  })
+
   it('leaves a message about a lost entry where it is', async () => {
     refuses(500)
     await expect(layer.putRecord(record)).rejects.toThrow('500')
     isUnreachable()
     await comeBack()
     expect(messages()).toEqual([expect.stringContaining('500')])
+  })
+
+  it('does not bring back a message he has closed, until the server has answered in between', async () => {
+    isUnreachable()
+    await comeBack()
+    closeMessage()
+    isUnreachable()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(requests).toHaveLength(2)
+    expect(messages()).toEqual([])
+
+    replies.push({ status: 200, body: { rev: 7, items: [], versions: [], records: [] } })
+    await layer.loadSnapshot()
+    isUnreachable()
+    await comeBack()
+    expect(messages()).toEqual([expect.stringContaining('連不上 Mac Studio')])
+  })
+
+  it('brings back a message he has closed when he comes back to the page once more: he may have been away to see to it', async () => {
+    isUnreachable()
+    await comeBack()
+    closeMessage()
+    await comeBack('hidden')
+    isUnreachable()
+    await comeBack()
+    expect(messages()).toEqual([expect.stringContaining('連不上 Mac Studio')])
+  })
+
+  it('is news when the message he closed before it was about an entry the server refused', async () => {
+    refuses(500)
+    await expect(layer.putRecord(record)).rejects.toThrow('500')
+    closeMessage()
+    isUnreachable()
+    await comeBack()
+    expect(messages()).toEqual([expect.stringContaining('連不上 Mac Studio')])
   })
 
   it('is not repeated behind the back of someone who has left again', async () => {

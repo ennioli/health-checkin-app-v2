@@ -1,6 +1,6 @@
 import { expect, type Page } from '@playwright/test'
 import { openPlan, seedBackup } from '../e2e/seed'
-import { open, openOn } from './page'
+import { closeMessage, open, openOn } from './page'
 import { cannotRun, test, type StoreFile } from './server'
 
 test.skip(cannotRun !== null, cannotRun ?? '')
@@ -58,7 +58,9 @@ test('one item as well when the server stored it but its answer got lost', async
   await loseOneAnswer(page)
   await page.getByRole('button', { name: '＋ 伸展' }).click()
   await expect(page.getByRole('alert')).toContainText(REFUSED)
+  await closeMessage(page)
   await page.getByRole('button', { name: '＋ 伸展' }).click()
+  await expect(page.getByRole('button', { name: '＋ 伸展' })).toHaveCount(0)
   await expect(page.getByRole('alert')).toHaveCount(0)
   await server.quiet()
   expect(made().sort()).toEqual(['便當達標', '伸展'].sort())

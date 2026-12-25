@@ -47,6 +47,35 @@ export async function comeBackTo(page: Page) {
   await turn(page, 'visible')
 }
 
+/** The server stores the next entry, but its answer never gets back to the page. */
+export const loseTheAnswer = (page: Page) =>
+  page.route(
+    '**/api/ops',
+    async (route) => {
+      await route.fetch()
+      await route.abort()
+    },
+    { times: 1 },
+  )
+
+/** The next entry is refused, though not before the function handed back here is called. */
+export async function refuseLater(page: Page) {
+  let refuse = () => {}
+  const called = new Promise<void>((done) => (refuse = done))
+  await page.route(
+    '**/api/ops',
+    async (route) => {
+      await called
+      await route.fulfill({ status: 502, body: '{}' })
+    },
+    { times: 1 },
+  )
+  return refuse
+}
+
+/** The message at the top of the page stays until this. */
+export const closeMessage = (page: Page) => page.getByRole('button', { name: '關閉訊息' }).click()
+
 export const pick = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 export const isPicked = (page: Page, name: string, picked = true) =>
   expect(pick(page, name)).toHaveAttribute('aria-pressed', String(picked))

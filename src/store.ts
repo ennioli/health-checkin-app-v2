@@ -92,6 +92,7 @@ export interface Store {
   updateSettings: (patch: Partial<Settings>) => Promise<void>
   /** Everything as it is stored now, by this and every other device: for a backup file. */
   readAgain: () => Promise<Snapshot>
+  /** Resolves once everything is replaced; whether it reads back as it should is a question of its own. */
   applyRestore: (next: Snapshot) => Promise<void>
 }
 
@@ -136,10 +137,16 @@ export function useStore(): Store {
   const [loading, setLoading] = useState(true)
   const [copy] = useState(
     () =>
-      new WorkingCopy(EMPTY, load, (latest) => {
-        setSnapshot(latest)
-        setLoading(false)
-      }),
+      new WorkingCopy(
+        EMPTY,
+        load,
+        (latest) => {
+          setSnapshot(latest)
+          setLoading(false)
+        },
+        // The server build has said that it was not stored (src/lib/db-server.ts), and takes that back.
+        (reason) => window.dispatchEvent(new CustomEvent('checkin:settled', { detail: reason })),
+      ),
   )
   const reload = useCallback(async () => {
     await copy.reload()
@@ -393,9 +400,8 @@ export function useStore(): Store {
       await copy.saved()
       await replaceAll(next)
       copy.adopt(next) // from here on nothing starts from the data before it, even if reading it back fails
-      await reload()
     },
-    [copy, reload],
+    [copy],
   )
 
   return {

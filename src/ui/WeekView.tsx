@@ -1,4 +1,4 @@
-import { Fragment, useMemo } from 'react'
+import { Fragment, useMemo, useState } from 'react'
 import { BADGE_ICON, CATEGORIES, CATEGORY_LABEL, CATEGORY_SUB } from '../types'
 import { addDays, today, weekdayLabel } from '../lib/dates'
 import { feastDates, weekCounterTotal, weekDates, weekRows, weekSummary } from '../lib/week'
@@ -18,21 +18,23 @@ import type { Store } from '../store'
  *
  * The window used to be moved with the check-in screen's ‹ › date arrows, but
  * this is a menu page now (owner 2026-09-02) and that header is not on screen —
- * so the controls belong here.
+ * so the controls belong here. They move the window only: the check-in screen
+ * stays on its day until a day is tapped (owner 2026-12-25).
  */
 export function WeekView({
   store,
   date,
-  onDateChange,
   onPickDate,
 }: {
   store: Store
+  /** The day of the check-in screen; its week comes up first. */
   date: string
-  onDateChange: (date: string) => void
   onPickDate: (date: string) => void
 }) {
   const todayKey = today()
-  const dates = useMemo(() => weekDates(date), [date])
+  const [steppedTo, setSteppedTo] = useState<string | null>(null)
+  const shown = steppedTo ?? date
+  const dates = useMemo(() => weekDates(shown), [shown])
   // This week is the last one worth stepping to: the days after today are
   // rendered, but empty, and there is nothing beyond Sunday to look at.
   const isCurrentWeek = dates.includes(todayKey)
@@ -60,13 +62,13 @@ export function WeekView({
     () =>
       store.snapshot.items.flatMap((item) => {
         if (item.dataType !== 'counter') return []
-        const cap = versionInForce(store.versionsByItem.get(item.id) ?? [], date)?.weeklyCap
+        const cap = versionInForce(store.versionsByItem.get(item.id) ?? [], shown)?.weeklyCap
         if (cap === undefined) return []
         return [
           { item, cap, total: weekCounterTotal(item.id, store.recordsByKey, calWeek, exempt) },
         ]
       }),
-    [store.snapshot.items, store.versionsByItem, store.recordsByKey, date, calWeek, exempt],
+    [store.snapshot.items, store.versionsByItem, store.recordsByKey, shown, calWeek, exempt],
   )
 
   const range = `${fmtShort(dates[0])} – ${fmtShort(dates[6])}`
@@ -79,14 +81,17 @@ export function WeekView({
       </div>
 
       <div className="week-nav">
-        <button type="button" className="small" onClick={() => onDateChange(addDays(date, -7))}>
+        <button type="button" className="small" onClick={() => setSteppedTo(addDays(shown, -7))}>
           ‹ 上一週
         </button>
         <button
           type="button"
           className="small"
           disabled={isCurrentWeek}
-          onClick={() => onDateChange(addDays(date, 7))}
+          onClick={() => {
+            const next = addDays(shown, 7)
+            setSteppedTo(next < todayKey ? next : todayKey) // the caps shown are those of that day
+          }}
         >
           下一週 ›
         </button>
@@ -95,7 +100,7 @@ export function WeekView({
           type="button"
           className="small ghost"
           disabled={isCurrentWeek}
-          onClick={() => onDateChange(todayKey)}
+          onClick={() => setSteppedTo(todayKey)}
         >
           回到本週
         </button>
@@ -138,7 +143,12 @@ export function WeekView({
                     (d === todayKey ? 'today-col ' : '') + (d === date ? 'sel-col' : '')
                   }
                 >
-                  <button type="button" onClick={() => onPickDate(d)} title={`前往 ${d}`}>
+                  <button
+                    type="button"
+                    disabled={d > todayKey}
+                    onClick={() => onPickDate(d)}
+                    title={d > todayKey ? '還沒到' : `前往 ${d}`}
+                  >
                     {fmtShort(d)}
                     <br />
                     {weekdayLabel(d).replace('週', '')}

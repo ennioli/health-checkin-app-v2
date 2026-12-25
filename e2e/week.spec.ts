@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { openAllCards, openWeek, restoreSeed, seedBackup } from './seed'
+import { dayOffset, openAllCards, openWeek, restoreSeed, seedBackup, showsDay } from './seed'
 
 async function resetAndOnboard(page: Page) {
   await page.goto('./')
@@ -127,4 +127,63 @@ test('the week page moves its own window, and never past today', async ({ page }
   await page.getByRole('button', { name: '回到本週' }).click()
   expect(await range()).toBe(thisWeek)
   await expect(page.getByRole('button', { name: '下一週 ›' })).toBeDisabled()
+})
+
+test.describe('on a Wednesday, with days behind it and days still to come', () => {
+  const sinceWednesday = (new Date().getDay() + 4) % 7
+  const daysBefore = (days: number) => dayOffset(sinceWednesday + days)
+  const back = (page: Page) => page.getByRole('button', { name: '返回' }).click()
+
+  test.beforeEach(async ({ page }) => {
+    await page.clock.setFixedTime(new Date(`${daysBefore(0)}T12:00:00`))
+    const snacks = { id: 'it-snacks', name: '零食甜食', category: 'diet', dataType: 'counter' }
+    const backup = seedBackup([{ id: 'it-bento', name: '便當達標' }, snacks])
+    const { versions } = backup.definitions[1]
+    const allows = (weeklyCap: number, more = {}) => ({ ...versions[0], weeklyCap, ...more })
+    const fromFriday = { id: 'ver-from-friday', effectiveFrom: daysBefore(-2) }
+    versions.splice(0, 1, allows(4), allows(9, fromFriday))
+    await restoreSeed(page, backup)
+    await showsDay(page, daysBefore(0))
+  })
+
+  test('a look at other weeks leaves the check-in screen on its day; a tap on a day moves it', async ({
+    page,
+  }) => {
+    await page.getByRole('button', { name: '前一天' }).click()
+    await openWeek(page)
+    await page.getByRole('button', { name: '‹ 上一週' }).click()
+    await back(page)
+    await showsDay(page, daysBefore(1))
+
+    await openWeek(page)
+    await expect(page.locator('thead th.sel-col')).toHaveText(/二$/)
+    await page.getByRole('button', { name: '‹ 上一週' }).click()
+    await expect(page.locator('thead th.sel-col')).toHaveCount(0) // that day is not in this week
+    await page.getByRole('button', { name: '回到本週' }).click()
+    await back(page)
+    await showsDay(page, daysBefore(1))
+
+    await openWeek(page)
+    await page.getByRole('button', { name: '‹ 上一週' }).click()
+    await page.getByTitle(`前往 ${daysBefore(9)}`).click()
+    await showsDay(page, daysBefore(9))
+  })
+
+  test('a day that has not come yet cannot be opened', async ({ page }) => {
+    await openWeek(page)
+    const days = page.locator('thead th button')
+    for (const come of [0, 1, 2]) await expect(days.nth(come)).toBeEnabled()
+    for (const toCome of [3, 4, 5, 6]) await expect(days.nth(toCome)).toBeDisabled()
+  })
+
+  test('「下一週」 does not lead to a day that has not come yet either', async ({ page }) => {
+    for (let day = 0; day < 3; day++) await page.getByRole('button', { name: '前一天' }).click()
+    await openWeek(page) // from last Sunday, seven days on is next Sunday
+    await page.getByRole('button', { name: '下一週 ›' }).click()
+    await expect(page.locator('thead th.today-col')).toHaveCount(1)
+    // The limits shown are those of that day: today's, not those that begin on Friday.
+    await expect(page.locator('.chip', { hasText: '零食甜食' })).toHaveText('週零食甜食 0/4')
+    await back(page)
+    await showsDay(page, daysBefore(3))
+  })
 })

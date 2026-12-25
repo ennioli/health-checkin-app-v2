@@ -76,7 +76,7 @@ export function Plan({ store }: { store: Store }) {
                   key={p.key}
                   type="button"
                   className="small"
-                  onClick={() => void store.addPresetItems([p], todayKey)}
+                  onClick={() => void store.addPresetItems([p], today())}
                 >
                   ＋ {p.name}
                 </button>

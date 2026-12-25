@@ -104,6 +104,10 @@ export function Toggle({
 
 const NOT_STORED_MS = 2000
 
+/** For the message about what could not be stored (lib/db-server.ts). */
+const tell = (what: 'clash' | 'settled', about: unknown) =>
+  window.dispatchEvent(new CustomEvent(`checkin:${what}`, { detail: about }))
+
 /**
  * Numeric field with explicit ▲▼ steppers. iOS renders no spinner on a bare
  * number input, so without these the phone would have no tap-to-adjust at
@@ -121,6 +125,7 @@ function NumField({
   shown,
   suggestion,
   step,
+  beside,
   disabled,
   onCommit,
 }: {
@@ -131,21 +136,37 @@ function NumField({
   /** Muted hint shown while the field is empty; also the ▲▼ starting point. */
   suggestion?: string
   step: number
+  /** What is stored together with it: the other half of a blood pressure. */
+  beside?: string
   disabled?: boolean
   onCommit: (value: number | null, raw?: string) => Promise<unknown>
 }) {
   // What is being typed, and for which record. It stays in the box until the
   // field is left: the store knows "70.0" only as 70, and neither a save nor a
   // download may change the box under the typist's fingers.
-  const [typed, setTyped] = useState<{ recordKey: string; text: string } | null>(null)
+  const [typed, setTyped] = useState<{
+    recordKey: string
+    text: string
+    /** One for all the keys of one typing: those that could not be stored. */
+    refused: Array<{ reason: unknown; beside?: string }>
+  } | null>(null)
   const type = ({ value: text, validity }: HTMLInputElement) => {
-    const now = { recordKey, text }
+    const refused = typed?.recordKey === recordKey ? typed.refused : []
+    const now = { recordKey, text, refused }
     setTyped(now)
     if (validity.badInput) return // "70e" reads as '', but the field is not empty
-    onCommit(text === '' ? null : Number(text)).catch(() => {
-      // Not stored. Show what is, once the typing has stopped.
-      setTimeout(() => setTyped((t) => (t === now ? null : t)), NOT_STORED_MS)
-    })
+    onCommit(text === '' ? null : Number(text)).then(
+      () => {
+        // This holds those digits as well, but not what was lost in the other half of a blood pressure.
+        for (const lost of refused.splice(0))
+          if (lost.beside === beside) tell('settled', lost.reason)
+      },
+      (reason) => {
+        refused.push({ reason, beside })
+        // Not stored. Show what is, once the typing has stopped.
+        setTimeout(() => setTyped((t) => (t === now ? null : t)), NOT_STORED_MS)
+      },
+    )
   }
   const decimals = Number.isInteger(step) ? 0 : 1
   const bump = (dir: 1 | -1) => {
@@ -233,6 +254,7 @@ export function BPInput({
         shown={sys ?? ''}
         suggestion={defSys || undefined}
         step={1}
+        beside={baseDia}
         disabled={disabled}
         onCommit={(v) => emit(v === null ? '' : String(v), baseDia)}
       />
@@ -243,6 +265,7 @@ export function BPInput({
         shown={dia ?? ''}
         suggestion={defDia || undefined}
         step={1}
+        beside={baseSys}
         disabled={disabled}
         onCommit={(v) => emit(baseSys, v === null ? '' : String(v))}
       />
@@ -287,6 +310,13 @@ export function YesNo({
 
 const TEXT_COMMIT_MS = 700
 
+/** Words that were not in yet when their box went from the screen: another day, another page, a folded card. */
+const left = new Map<string, { text: string; own: Array<{ text: string }>; forget: () => void }>()
+
+/** Two notes as one, or the longer one where it holds the other. */
+const together = (theirs: string, his: string) =>
+  theirs.includes(his) ? theirs : his.includes(theirs) ? his : `${theirs}\n${his}`
+
 /**
  * Free-text field that keeps its own draft.
  *
@@ -298,24 +328,27 @@ const TEXT_COMMIT_MS = 700
  * a pause, and the element is never overwritten while the user is mid-edit.
  */
 export function TextField({
+  recordKey,
   label,
   value,
   disabled,
   onChange,
 }: {
+  recordKey: string
   label: string
   value: RecordValue
   disabled?: boolean
   onChange: (value: RecordValue, was?: RecordValue | RecordValue[]) => Promise<boolean>
 }) {
   const committed = typeof value === 'string' ? value : ''
-  const [draft, setDraft] = useState(committed)
+  const [found] = useState(() => left.get(recordKey))
+  const [draft, setDraft] = useState(found?.text ?? committed)
   const box = useRef<HTMLTextAreaElement>(null)
   // Composing = the IME is holding an unconfirmed buffer; dirty = the draft is
   // ahead of the store. Refs, not state: both are read inside timers and event
   // handlers that must see the current value, not the one from their render.
   const composing = useRef(false)
-  const dirty = useRef(false)
+  const dirty = useRef(found !== undefined)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Latest onChange, so the unmount flush never fires a stale closure.
   const emit = useRef(onChange)
@@ -325,22 +358,51 @@ export function TextField({
   // later, so they may only replace what is this box's own (`own`): the note
   // they started from and all it has sent since, as an answer can get lost or
   // still be on its way. One written on another device since then stays.
-  const refused = useRef(false)
-  const own = useRef([{ text: committed }])
+  const refused = useRef(found !== undefined)
+  const own = useRef(found?.own ?? [{ text: committed }])
   const sending = useRef(0)
+  // By then another device has written this note. His words stay in the box, beside that note, and go nowhere until
+  // he has put the two together (owner 2026-12-25).
+  const [clash, showClash] = useState(false)
+  const clashing = useRef(false)
+  const setClash = (now: boolean) => {
+    clashing.current = now
+    showClash(now)
+    if (now) tell('clash', recordKey)
+  }
+
+  const adopt = () => {
+    setDraft(committed)
+    if (sending.current === 0) own.current = [{ text: committed }]
+  }
+  const giveWay = () => {
+    dirty.current = refused.current = false
+    setClash(false)
+    tell('settled', recordKey)
+    adopt()
+  }
+  const putTogether = () => {
+    const both = together(committed, draft)
+    own.current = [{ text: committed }] // the note he has just seen: one that is newer still stays
+    setClash(false)
+    setDraft(both)
+    void commit(both)
+  }
 
   // Adopt an external change (a restore, a day switch) only when this field is
   // not mid-edit — otherwise it would yank the text out from under the typist.
   useEffect(() => {
-    if (dirty.current || composing.current) return
-    setDraft(committed)
-    if (sending.current === 0) own.current = [{ text: committed }]
+    if (!dirty.current && !composing.current) return adopt()
+    const theirs = refused.current && !own.current.some(({ text }) => text === committed)
+    // A note that holds all his words is one he can just have, once he is not in the box.
+    if (theirs && committed.includes(latest.current) && !box.current?.matches(':focus')) giveWay()
+    else setClash(theirs)
   }, [committed])
 
   const commit = async (text: string) => {
     if (timer.current) clearTimeout(timer.current)
     timer.current = null
-    if (!dirty.current) return
+    if (!dirty.current || clashing.current) return
     dirty.current = false
     sending.current++
     const was = refused.current ? own.current.map((sent) => sent.text || null) : undefined
@@ -353,13 +415,14 @@ export function TextField({
     if (stored) {
       refused.current = false
       own.current = own.current.slice(own.current.indexOf(sent)) // and what was sent after it
+      if (gone.current && !dirty.current && sending.current === 0) gone.current()
       return
     }
-    if (stored === null) refused.current = true
-    if (dirty.current) return // more was typed since, and goes out with these words
-    // They stay in the box: until they are in, or until he leaves it to the newer note.
-    if (stored === null || box.current?.matches(':focus')) dirty.current = true
-    else refused.current = false
+    refused.current = dirty.current = true // they stay in the box until they are in
+    if (stored === false && gone.current) {
+      clashing.current = true // no use sending them again before he is back here
+      tell('clash', recordKey)
+    }
   }
 
   const schedule = (text: string) => {
@@ -375,44 +438,72 @@ export function TextField({
   // the pause window's worth of typing.
   const latest = useRef(draft)
   latest.current = draft
+  // Set once the box has gone from the screen with words that were not in yet: forgets them.
+  const gone = useRef<(() => void) | null>(null)
   useEffect(() => {
     const flush = () => void commit(latest.current)
-    window.addEventListener('pagehide', flush)
-    document.addEventListener('visibilitychange', flush)
-    return () => {
+    const forget = () => {
       window.removeEventListener('pagehide', flush)
       document.removeEventListener('visibilitychange', flush)
+      if (left.get(recordKey)?.forget === forget) left.delete(recordKey)
+    }
+    window.addEventListener('pagehide', flush)
+    document.addEventListener('visibilitychange', flush)
+    gone.current = null
+    if (found) {
+      left.get(recordKey)?.forget() // they are here again
+      schedule(found.text)
+    }
+    return () => {
       flush()
+      if (!dirty.current && sending.current === 0) return forget()
+      gone.current = forget
+      left.set(recordKey, { text: latest.current, own: own.current, forget })
     }
   }, [])
 
   return (
-    <textarea
-      ref={box}
-      aria-label={label}
-      disabled={disabled}
-      value={draft}
-      placeholder="今天想記下什麼？"
-      onCompositionStart={() => {
-        composing.current = true
-      }}
-      onCompositionEnd={(e) => {
-        composing.current = false
-        // Chrome fires compositionend *after* the final input event, Safari
-        // before it — read the element rather than trusting the order.
-        const text = e.currentTarget.value
-        dirty.current = true
-        setDraft(text)
-        schedule(text)
-      }}
-      onChange={(e) => {
-        const text = e.target.value
-        dirty.current = true
-        setDraft(text)
-        if (!composing.current) schedule(text)
-      }}
-      onBlur={(e) => void commit(e.target.value)}
-    />
+    <div className="note">
+      <textarea
+        ref={box}
+        id={`note-${recordKey.split('|')[1]}`} // the same on every day: App.tsx finds the box of the new day by it
+        aria-label={label}
+        disabled={disabled}
+        value={draft}
+        placeholder="今天想記下什麼？"
+        onCompositionStart={() => {
+          composing.current = true
+        }}
+        onCompositionEnd={(e) => {
+          composing.current = false
+          // Chrome fires compositionend *after* the final input event, Safari
+          // before it — read the element rather than trusting the order.
+          const text = e.currentTarget.value
+          dirty.current = true
+          setDraft(text)
+          schedule(text)
+        }}
+        onChange={(e) => {
+          const text = e.target.value
+          dirty.current = true
+          setDraft(text)
+          if (!composing.current) schedule(text)
+        }}
+        onBlur={(e) => {
+          if (clash && committed.includes(e.target.value)) giveWay()
+          else void commit(e.target.value)
+        }}
+      />
+      {clash ? (
+        <div className="banner warn" role="status">
+          別台已經改過這則備註：
+          <p>{committed || '（清空了）'}</p>
+          <button type="button" className="small" onClick={putTogether}>
+            把兩段合起來
+          </button>
+        </div>
+      ) : null}
+    </div>
   )
 }
 
@@ -467,6 +558,7 @@ export function ItemControl({
       return (
         <TextField
           key={recordKey} // a new day gets a new field; the old one saves its draft as it goes
+          recordKey={recordKey}
           label={item.name}
           value={value}
           disabled={disabled}

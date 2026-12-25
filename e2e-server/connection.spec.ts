@@ -69,7 +69,7 @@ test('after a save whose download failed the page does not take itself for up to
   await server.writeElsewhere(onThePhone('silver'))
   await page.route('**/api/snapshot', (route) => route.abort())
   await pick(page, '便當達標：完全').click()
-  await expect(message(page)).toContainText(OFFLINE)
+  await expect(message(page)).toContainText('已存，畫面稍後更新')
   expect(recorded(server.store())).toEqual({ 伸展: 'silver', 便當達標: 'gold' })
 
   await page.unroute('**/api/snapshot')
