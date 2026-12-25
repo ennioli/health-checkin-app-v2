@@ -34,6 +34,7 @@ function boundToScalar(bound: number | string | undefined, version: ItemVersion)
 }
 
 function matchesBand(scalar: number, band: Band, version: ItemVersion): boolean {
+  if (band.min === undefined && band.max === undefined) return false // emptied: this tier is not used
   const min = boundToScalar(band.min, version)
   const max = boundToScalar(band.max, version)
   if (min !== null && scalar < min) return false

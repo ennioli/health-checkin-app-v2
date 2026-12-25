@@ -26,12 +26,15 @@ export function Onboarding({ store }: { store: Store }) {
 
   const start = async () => {
     setBusy(true)
-    await store.addPresetItems(
-      PRESETS.filter((p) => selected.has(p.key)),
-      today(),
-    )
-    await store.updateSettings({ onboarded: true })
-    setBusy(false)
+    try {
+      await store.addPresetItems(
+        PRESETS.filter((p) => selected.has(p.key)),
+        today(),
+      )
+      await store.updateSettings({ onboarded: true })
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (

@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { expect, type Page } from '@playwright/test'
 
 export function dayOffset(days: number): string {
@@ -77,6 +78,43 @@ export function seedRecord(itemId: string, date: string, value: unknown) {
   }
 }
 
+export async function openPlan(page: Page) {
+  await page.getByRole('button', { name: '選單' }).click()
+  await page.getByRole('button', { name: /計畫（項目與標準）/ }).click()
+}
+
+export async function openData(page: Page) {
+  await page.getByRole('button', { name: '選單' }).click()
+  await page.getByRole('button', { name: /資料（備份・還原）/ }).click()
+}
+
+/** The backup file that a button hands out. */
+export async function downloaded(page: Page, button: string) {
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: button }).click()
+  return JSON.parse(await readFile(await (await download).path(), 'utf8'))
+}
+
+/** Everything in one object store: what was written, not what is on screen. */
+export function readStore<T>(page: Page, name: 'itemVersions' | 'records'): Promise<T[]> {
+  return page.evaluate(
+    (name) =>
+      new Promise<T[]>((resolve, reject) => {
+        const open = indexedDB.open('health-checkin-v2')
+        open.onerror = () => reject(open.error)
+        open.onsuccess = () => {
+          const all = open.result.transaction(name).objectStore(name).getAll()
+          all.onerror = () => reject(all.error)
+          all.onsuccess = () => {
+            open.result.close()
+            resolve(all.result)
+          }
+        }
+      }),
+    name,
+  )
+}
+
 /** 近一週 lives in the menu now, not on a permanent tab row. */
 export async function openWeek(page: Page) {
   await page.getByRole('button', { name: '選單' }).click()
@@ -120,8 +158,12 @@ export async function restoreSeed(page: Page, payload: unknown) {
   await expect(onboard.or(bar).first()).toBeVisible()
   if (await onboard.isVisible()) await onboard.click()
   await expect(bar).toBeVisible()
-  await page.getByRole('button', { name: '選單' }).click()
-  await page.getByRole('button', { name: /資料（備份・還原）/ }).click()
+  await restoreHere(page, payload)
+}
+
+/** The same from the check-in screen that is open now, without loading the page again. */
+export async function restoreHere(page: Page, payload: unknown) {
+  await openData(page)
   await page.locator('input[type=file]').setInputFiles({
     name: 'seed.json',
     mimeType: 'application/json',

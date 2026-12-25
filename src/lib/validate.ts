@@ -12,7 +12,7 @@ import {
   type ItemVersion,
   type Scoring,
 } from '../types'
-import { isValidDateKey, isValidTime } from './dates'
+import { isValidDateKey } from './dates'
 
 export interface ValidationResult {
   ok: boolean
@@ -21,6 +21,7 @@ export interface ValidationResult {
 }
 
 const SCORINGS: Scoring[] = ['tiered', 'recorded', 'observe', 'none']
+const DIRECTIONS = ['atLeast', 'atMost', 'range']
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -30,10 +31,19 @@ function isIsoDateTime(v: unknown): boolean {
   return typeof v === 'string' && !Number.isNaN(Date.parse(v))
 }
 
+/** For a field that may be left out. */
+function isTextIfAny(v: unknown): boolean {
+  return v === undefined || typeof v === 'string'
+}
+
+/**
+ * Everything a dialog has ever stored as a limit, also one it could not read (limits.ts): null, or a time no clock
+ * shows. The app lives with those, and refusing them would refuse every backup from then on.
+ */
 function isBound(v: unknown): boolean {
+  if (v === null || v === undefined) return true
   if (typeof v === 'number') return Number.isFinite(v)
-  if (typeof v === 'string') return isValidTime(v) || Number.isFinite(Number(v))
-  return false
+  return typeof v === 'string' && (/^\d{1,2}:\d{2}$/.test(v) || Number.isFinite(Number(v)))
 }
 
 function validateBands(bands: unknown, path: string, errors: string[]): void {
@@ -52,15 +62,8 @@ function validateBands(bands: unknown, path: string, errors: string[]): void {
     if (!(BADGE_ORDER as readonly string[]).includes(band.badge)) {
       errors.push(`${path}.bands[${i}]: badge 無效（${String(band.badge)}）`)
     }
-    if (band.min === undefined && band.max === undefined) {
-      errors.push(`${path}.bands[${i}]: 至少要有 min 或 max`)
-    }
-    if (band.min !== undefined && !isBound(band.min)) {
-      errors.push(`${path}.bands[${i}]: min 型態錯誤`)
-    }
-    if (band.max !== undefined && !isBound(band.max)) {
-      errors.push(`${path}.bands[${i}]: max 型態錯誤`)
-    }
+    if (!isBound(band.min)) errors.push(`${path}.bands[${i}]: min 型態錯誤`)
+    if (!isBound(band.max)) errors.push(`${path}.bands[${i}]: max 型態錯誤`)
   }
 }
 
@@ -83,6 +86,16 @@ function validateVersion(raw: unknown, path: string, errors: string[]): ItemVers
   }
   if (!SCORINGS.includes(v.scoring)) errors.push(`${path}.scoring: 無效（${String(v.scoring)}）`)
   if (v.bands !== undefined) validateBands(v.bands, path, errors)
+  if (v.direction !== undefined && !DIRECTIONS.includes(v.direction)) {
+    errors.push(`${path}.direction: 無效`)
+  }
+  if (!isTextIfAny(v.note)) errors.push(`${path}.note: 型態錯誤`)
+  if (
+    v.choices !== undefined &&
+    !(Array.isArray(v.choices) && v.choices.every((choice) => typeof choice === 'string'))
+  ) {
+    errors.push(`${path}.choices: 必須是文字陣列`)
+  }
   if (v.anchor !== undefined && v.anchor !== 'noon' && v.anchor !== 'midnight') {
     errors.push(`${path}.anchor: 無效`)
   }
@@ -102,6 +115,20 @@ function validateVersion(raw: unknown, path: string, errors: string[]): ItemVers
   }
   if (!isIsoDateTime(v.createdAt)) errors.push(`${path}.createdAt: 不是有效時間`)
   return v
+}
+
+/** A field that is missing is fine: the app fills in its default. */
+function validateSettings(settings: Record<string, unknown>, errors: string[]): void {
+  const { lastBackupAt = null, suggestionSnoozedUntil = {}, onboarded = false } = settings
+  if (lastBackupAt !== null && !isIsoDateTime(lastBackupAt)) {
+    errors.push('settings.lastBackupAt: 不是有效時間')
+  }
+  if (!isPlainObject(suggestionSnoozedUntil)) {
+    errors.push('settings.suggestionSnoozedUntil: 必須是物件')
+  } else if (Object.values(suggestionSnoozedUntil).some((until) => typeof until !== 'string')) {
+    errors.push('settings.suggestionSnoozedUntil: 型態錯誤')
+  }
+  if (typeof onboarded !== 'boolean') errors.push('settings.onboarded: 必須是布林')
 }
 
 /**
@@ -136,6 +163,8 @@ export function validateBackup(parsed: unknown): ValidationResult {
 
   if (errors.length > 0) return { ok: false, errors, backup: null }
 
+  validateSettings(b.settings as unknown as Record<string, unknown>, errors)
+
   // --- definitions -------------------------------------------------------
   const itemIds = new Set<string>()
   const versionIds = new Set<string>()
@@ -162,6 +191,9 @@ export function validateBackup(parsed: unknown): ValidationResult {
     if (!(DATA_TYPES as readonly string[]).includes(item.dataType as DataType)) {
       errors.push(`${path}.item.dataType: 無效（${String(item.dataType)}）`)
     }
+    if (!isTextIfAny(item.unit)) errors.push(`${path}.item.unit: 型態錯誤`)
+    if (!isTextIfAny(item.presetKey)) errors.push(`${path}.item.presetKey: 型態錯誤`)
+    if (!isIsoDateTime(item.createdAt)) errors.push(`${path}.item.createdAt: 不是有效時間`)
 
     if (!Array.isArray(def.versions) || def.versions.length === 0) {
       errors.push(`${path}.versions: 必須是非空陣列`)

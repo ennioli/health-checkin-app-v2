@@ -25,7 +25,7 @@ type Stage =
 export function DataPage({ store }: { store: Store }) {
   const fileRef = useRef<HTMLInputElement>(null)
   const [stage, setStage] = useState<Stage>({ kind: 'idle' })
-  const [safetySaved, setSafetySaved] = useState(false)
+  const [safety, setSafety] = useState<BackupStats | null>(null) // what the safety copy he downloaded holds
   const [safetyConfirmed, setSafetyConfirmed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -34,14 +34,14 @@ export function DataPage({ store }: { store: Store }) {
 
   const downloadBackup = async () => {
     const dateKey = today()
-    const backup = buildBackup(store.snapshot, new Date().toISOString())
+    const backup = buildBackup(await store.readAgain(), new Date().toISOString())
     downloadJSON(backupFilename(dateKey), serializeBackup(backup))
     await store.updateSettings({ lastBackupAt: new Date().toISOString() })
   }
 
   const pickFile = async (file: File) => {
     setError(null)
-    setSafetySaved(false)
+    setSafety(null)
     setSafetyConfirmed(false)
     const text = await file.text()
     const result = parseAndValidate(text)
@@ -53,13 +53,13 @@ export function DataPage({ store }: { store: Store }) {
     setStage({ kind: 'confirm', filename: file.name, backup: result.backup })
   }
 
-  const downloadSafety = () => {
+  const downloadSafety = async () => {
     try {
-      const backup = buildBackup(store.snapshot, new Date().toISOString())
+      const backup = buildBackup(await store.readAgain(), new Date().toISOString())
       downloadJSON(backupFilename(today(), 'health-checkin-safety'), serializeBackup(backup))
-      setSafetySaved(true)
+      setSafety(statsFromBackup(backup))
     } catch (err) {
-      setSafetySaved(false)
+      setSafety(null)
       setError(`無法產生 safety backup，還原已停止：${String(err)}`)
     }
   }
@@ -164,7 +164,7 @@ export function DataPage({ store }: { store: Store }) {
           </div>
 
           <h3 style={{ marginTop: 16 }}>步驟 1：先保住現在的資料</h3>
-          <button type="button" onClick={downloadSafety}>
+          <button type="button" onClick={() => void downloadSafety()}>
             下載目前資料的 safety backup
           </button>
 
@@ -173,12 +173,13 @@ export function DataPage({ store }: { store: Store }) {
               <input
                 id="safety-confirm"
                 type="checkbox"
-                disabled={!safetySaved}
+                disabled={!safety}
                 checked={safetyConfirmed}
                 onChange={(e) => setSafetyConfirmed(e.target.checked)}
               />
               <label htmlFor="safety-confirm">
-                我已經確認 safety backup 檔案真的存下來了（{currentStats.recordCount} 筆紀錄）。
+                我已經確認 safety backup 檔案真的存下來了（{(safety ?? currentStats).recordCount}{' '}
+                筆紀錄）。
                 <br />
                 <span className="muted">
                   瀏覽器無法替你確認檔案是否存檔成功，所以這一步只能由你來確認。
@@ -192,7 +193,7 @@ export function DataPage({ store }: { store: Store }) {
             <button
               type="button"
               className="primary"
-              disabled={!safetySaved || !safetyConfirmed || busy}
+              disabled={!safety || !safetyConfirmed || busy}
               onClick={() => void doRestore(stage.backup)}
             >
               {busy ? '取代中…' : '確認全量取代'}

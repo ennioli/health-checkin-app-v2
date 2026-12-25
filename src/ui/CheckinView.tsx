@@ -397,13 +397,14 @@ function ItemRow({
           </span>
         ) : null}
         <ItemControl
+          recordKey={`${date}|${item.id}`}
           item={item}
           version={version}
           value={record?.value ?? null}
           fallback={itemDefault(item)}
           carried={carried}
           disabled={false}
-          onChange={(value) => void store.setValue(item.id, date, value)}
+          onChange={(value, was) => store.setValue(item.id, date, value, was)}
         />
       </div>
     </div>

@@ -6,7 +6,7 @@
  *
  * The GitHub Pages build never loads this file; its IndexedDB layer and tests are unchanged.
  */
-import type { DayRecord, Item, ItemVersion, Settings } from '../types'
+import type { DayRecord, Item, ItemVersion, RecordValue, Settings } from '../types'
 import { DEFAULT_SETTINGS } from '../types'
 
 export const STORES = ['items', 'itemVersions', 'records', 'meta'] as const
@@ -22,8 +22,8 @@ export interface Snapshot {
 type Op =
   | { op: 'putItem'; item: Item }
   | { op: 'putVersion'; version: ItemVersion }
-  | { op: 'putRecord'; record: DayRecord }
-  | { op: 'deleteRecord'; key: string }
+  | { op: 'putRecord'; record: DayRecord; was?: RecordValue | RecordValue[] }
+  | { op: 'deleteRecord'; key: string; was?: RecordValue | RecordValue[] }
   | { op: 'saveSettings'; settings: Settings }
   | { op: 'deleteItemCascade'; itemId: string }
   | { op: 'replaceAll'; snapshot: Snapshot }
@@ -31,7 +31,7 @@ type Op =
 const API = `${import.meta.env.BASE_URL}api/`
 const OFFLINE = '連不上 Mac Studio：這台裝置的 Tailscale 有開嗎？'
 
-/** The store's revision as of this page's last read or write; another device's write moves it on. */
+/** The store's revision that this page shows; another device's write moves it on. null: the page may show less. */
 let lastRev: number | null = null
 
 function banner(text: string | null): void {
@@ -50,34 +50,62 @@ function banner(text: string | null): void {
   el.textContent = text
 }
 
+/** Requests that failed so far on this page. */
+let failures = 0
+
 function fail(text: string): never {
+  failures++
   banner(text)
   throw new Error(text)
 }
 
 async function request(path: string, init?: RequestInit): Promise<unknown> {
+  const failuresBefore = failures
   let res: Response
+  let body: unknown
   try {
     res = await fetch(API + path, { cache: 'no-store', ...init })
+    if (res.ok) body = await res.json() // can break off half way as well
   } catch {
     fail(`${OFFLINE}剛才的動作沒有存到；連上後重新整理再做一次。`)
   }
   if (!res.ok) fail(`伺服器回 ${res.status}，剛才的動作沒有存到；重新整理後再做一次。`)
-  banner(null)
-  return res.json()
+  // The message goes once the page has read the store again: not with another entry that lands, nor with an answer
+  // that was asked for before the failure.
+  if (!init && failures === failuresBefore) banner(null)
+  return body
 }
 
-async function send(ops: Op[]): Promise<void> {
+// The browser drops an ordinary request when its page goes away. One with keepalive still arrives, but all those
+// under way together may carry no more than 64 KB, so a restore or a very long note goes without. What is small
+// also has a time limit: the screen shows a change before it is stored, so silence must end in the message too.
+const SMALL_BYTES = 32 * 1024
+const GIVE_UP_MS = 15_000
+
+async function post(ops: Op[]): Promise<{ rev: number; skipped?: number }> {
+  const body = JSON.stringify({ ops })
+  const small = new Blob([body]).size <= SMALL_BYTES
   const out = (await request('ops', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Checkin': '1' },
-    body: JSON.stringify({ ops }),
-  })) as { rev: number }
-  lastRev = out.rev
+    body,
+    keepalive: small,
+    signal: small ? AbortSignal.timeout(GIVE_UP_MS) : null,
+  })) as { rev: number; skipped?: number }
+  // Any other step up means that another device wrote in between, which this page does not show yet.
+  if (!out.skipped && lastRev !== null && out.rev === lastRev + 1) lastRev = out.rev
+  return out
 }
+const send = async (ops: Op[]): Promise<void> => void (await post(ops))
+/** Resolves with false when it gave way to something newer from another device. */
+const sendRecord = async (op: Op): Promise<boolean> => !(await post([op])).skipped
 
 export async function loadSnapshot(): Promise<Snapshot> {
-  const s = (await request('snapshot')) as Omit<Snapshot, 'settings'> & {
+  const answer = request('snapshot').catch((err) => {
+    checkLater()
+    throw err
+  })
+  const s = (await answer) as Omit<Snapshot, 'settings'> & {
     rev: number
     settings: Settings | null
   }
@@ -109,8 +137,11 @@ export const putDefinitions = (items: Item[], versions: ItemVersion[]) =>
     ...items.map((item): Op => ({ op: 'putItem', item })),
     ...versions.map((version): Op => ({ op: 'putVersion', version })),
   ])
-export const putRecord = (record: DayRecord) => send([{ op: 'putRecord', record }])
-export const deleteRecord = (key: string) => send([{ op: 'deleteRecord', key }])
+/** With `was`: only while the stored value is still that one, or one of those (null: none). */
+export const putRecord = (record: DayRecord, was?: RecordValue | RecordValue[]) =>
+  sendRecord({ op: 'putRecord', record, was })
+export const deleteRecord = (key: string, was?: RecordValue | RecordValue[]) =>
+  sendRecord({ op: 'deleteRecord', key, was })
 export const saveSettings = (settings: Settings) => send([{ op: 'saveSettings', settings }])
 export const deleteItemCascade = (itemId: string) => send([{ op: 'deleteItemCascade', itemId }])
 
@@ -123,14 +154,34 @@ export async function replaceAll(
   await send([{ op: 'replaceAll', snapshot: next }])
 }
 
-// Coming back to this page after another device wrote: tell the store to reload (store.ts listens for
-// `checkin:stale`). Only when the revision moved, so an unchanged store never disturbs what is on screen.
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible' || lastRev === null) return
-  fetch(API + 'health', { cache: 'no-store' })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((h: { rev: number } | null) => {
-      if (h && h.rev !== lastRev) window.dispatchEvent(new Event('checkin:stale'))
+const AGAIN_MS = 5_000
+let again: ReturnType<typeof setTimeout> | undefined
+
+/** After a failure: this page may show less than the server holds, so ask until there is an answer. */
+function checkLater(): void {
+  lastRev = null
+  clearTimeout(again)
+  again = setTimeout(check, AGAIN_MS)
+}
+
+// Coming back to this page, or the connection coming back: when another device wrote, or a download failed, tell the
+// store to load again (store.ts listens for `checkin:stale`). Only then, so an unchanged store never disturbs what is
+// on the screen. A page nobody looks at does not ask; coming back to it does.
+async function check(): Promise<void> {
+  clearTimeout(again)
+  if (document.visibilityState !== 'visible') return
+  try {
+    const res = await fetch(API + 'health', {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(GIVE_UP_MS),
     })
-    .catch(() => banner(OFFLINE))
-})
+    if (!res.ok) throw new Error(`the server answers ${res.status}`)
+    const { rev } = (await res.json()) as { rev: number }
+    if (rev !== lastRev) window.dispatchEvent(new Event('checkin:stale'))
+  } catch {
+    if (!document.getElementById('server-status')) banner(OFFLINE) // one about a lost entry says more, and stays
+    checkLater()
+  }
+}
+document.addEventListener('visibilitychange', check)
+window.addEventListener('online', check)

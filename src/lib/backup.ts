@@ -1,21 +1,29 @@
-import type { BackupDefinition, BackupFile, DayRecord, Settings } from '../types'
-import { BACKUP_SCHEMA_VERSION } from '../types'
+import type { BackupFile, DayRecord } from '../types'
+import { BACKUP_SCHEMA_VERSION, DEFAULT_SETTINGS } from '../types'
 import { daysBetween } from './dates'
 import type { Snapshot } from './db'
-import { groupVersionsByItem } from './versions'
+import { groupVersionsByItem, versionInForce } from './versions'
 
 export const APP_VERSION = '0.1.0'
 
+/**
+ * Leaves out what no page can show and the restore refuses, by the same rule as the server's `export`
+ * (../server/checkin_server.py, restorable): one record whose item is gone would cost the whole file.
+ */
 export function buildBackup(snapshot: Snapshot, exportedAt: string): BackupFile {
   const byItem = groupVersionsByItem(snapshot.versions)
-  const definitions: BackupDefinition[] = snapshot.items.map((item) => ({
-    item,
-    versions: byItem.get(item.id) ?? [],
-  }))
+  const definitions = snapshot.items
+    .map((item) => ({ item, versions: byItem.get(item.id) ?? [] }))
+    .filter(({ versions }) => versions.length > 0)
+  const itemIds = new Set(definitions.map(({ item }) => item.id))
+  const versionIds = new Set(definitions.flatMap(({ versions }) => versions.map((v) => v.id)))
 
   const records: Record<string, Record<string, DayRecord>> = {}
   for (const r of snapshot.records) {
-    ;(records[r.date] ??= {})[r.itemId] = r
+    const inForce = versionInForce(byItem.get(r.itemId) ?? [], r.date)
+    if (!itemIds.has(r.itemId) || !inForce) continue
+    const versionId = !r.versionId || versionIds.has(r.versionId) ? r.versionId : inForce.id
+    ;(records[r.date] ??= {})[r.itemId] = { ...r, versionId }
   }
 
   return {
@@ -33,7 +41,7 @@ export function backupToSnapshot(backup: BackupFile): Snapshot {
     items: backup.definitions.map((d) => d.item),
     versions: backup.definitions.flatMap((d) => d.versions),
     records: Object.values(backup.records).flatMap((byItem) => Object.values(byItem)),
-    settings: backup.settings as Settings,
+    settings: { ...DEFAULT_SETTINGS, ...backup.settings },
   }
 }
 
@@ -68,16 +76,9 @@ export function statsFromBackup(backup: BackupFile): BackupStats {
   }
 }
 
+/** Counts what a backup of it would hold, so that the page and the file never say different numbers. */
 export function statsFromSnapshot(snapshot: Snapshot): BackupStats {
-  const dates = [...new Set(snapshot.records.map((r) => r.date))].sort()
-  return {
-    dayCount: dates.length,
-    recordCount: snapshot.records.length,
-    itemCount: snapshot.items.length,
-    firstDate: dates[0] ?? null,
-    lastDate: dates.at(-1) ?? null,
-    exportedAt: null,
-  }
+  return { ...statsFromBackup(buildBackup(snapshot, '')), exportedAt: null }
 }
 
 /**

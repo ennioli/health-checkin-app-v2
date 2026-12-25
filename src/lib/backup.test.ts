@@ -10,10 +10,17 @@ import {
   saveSettings,
   type Snapshot,
 } from './db'
-import { backupToSnapshot, buildBackup, serializeBackup } from './backup'
-import { parseAndValidate } from './validate'
+import {
+  backupToSnapshot,
+  buildBackup,
+  serializeBackup,
+  statsFromBackup,
+  statsFromSnapshot,
+} from './backup'
+import { toBand } from './limits'
+import { parseAndValidate, validateBackup } from './validate'
 import { makeItem, makeRecord, makeVersion } from '../test/fixtures'
-import { DEFAULT_SETTINGS } from '../types'
+import { DEFAULT_SETTINGS, type Band } from '../types'
 
 async function freshDB() {
   await resetDBHandle()
@@ -105,6 +112,150 @@ describe('backup round trip', () => {
     const na = after.records.find((r) => r.notApplicable)
     expect(na).toBeDefined()
     expect(na!.value).toBeNull()
+  })
+})
+
+describe('what no page can show stays out of the file, or the restore would refuse all of it', () => {
+  const water = makeItem({ dataType: 'number', name: '飲水量' })
+  const plan = makeVersion(water.id, { effectiveFrom: '2026-01-01' })
+  const newPlan = makeVersion(water.id, { effectiveFrom: '2026-03-01' })
+  const good = makeRecord(water.id, '2026-02-10', 1800, { versionId: plan.id })
+  const file = (over: Partial<Snapshot>) => {
+    const settings = { ...DEFAULT_SETTINGS }
+    const whole = { items: [water], versions: [plan, newPlan], records: [good], settings, ...over }
+    const backup = buildBackup(whole, '2026-03-12T00:00:00.000Z')
+    expect(validateBackup(JSON.parse(serializeBackup(backup))).errors).toEqual([])
+    return backupToSnapshot(backup)
+  }
+
+  it('a record or a version whose item is gone', () => {
+    const { records, versions } = file({
+      records: [good, makeRecord('gone', '2026-02-10', 1)],
+      versions: [plan, newPlan, makeVersion('gone')],
+    })
+    expect(records).toEqual([good])
+    expect(versions).toEqual([plan, newPlan])
+  })
+
+  it('an item without a version, and its records', () => {
+    const bare = makeItem({ name: '沒有版次' })
+    const { items, records } = file({
+      items: [water, bare],
+      records: [good, makeRecord(bare.id, '2026-02-10', 1)],
+    })
+    expect(items).toEqual([water])
+    expect(records).toEqual([good])
+  })
+
+  it('a record on a day no version covers', () => {
+    const early = makeRecord(water.id, '2025-12-31', 1, { versionId: plan.id })
+    expect(file({ records: [early, good] }).records).toEqual([good])
+  })
+
+  it('and it is not counted either: he confirms the number of records in the file', () => {
+    const [water, plan] = [makeItem(), makeVersion('gone')]
+    const own = makeVersion(water.id, { effectiveFrom: '2026-01-01' })
+    const snapshot: Snapshot = {
+      items: [water],
+      versions: [own, plan],
+      records: [
+        makeRecord(water.id, '2026-03-10', 2400, { versionId: own.id }),
+        makeRecord('gone', '2026-03-11', 1),
+        makeRecord(water.id, '2025-12-31', 2000), // no version covers it
+      ],
+      settings: DEFAULT_SETTINGS,
+    }
+    const { exportedAt, ...file } = statsFromBackup(
+      buildBackup(snapshot, '2026-03-12T00:00:00.000Z'),
+    )
+    expect(file).toMatchObject({ recordCount: 1, dayCount: 1, lastDate: '2026-03-10' })
+    expect(statsFromSnapshot(snapshot)).toEqual({ ...file, exportedAt: null })
+  })
+
+  it('a version that is gone from a record: the one in force that day takes its place', () => {
+    const orphaned = makeRecord(water.id, '2026-03-10', 2400, { versionId: 'gone' })
+    expect(file({ records: [orphaned] }).records).toEqual([{ ...orphaned, versionId: newPlan.id }])
+  })
+})
+
+it('settings that a backup lacks come back at their defaults', () => {
+  const { settings, ...rest } = buildBackup(sampleSnapshot(), '2026-03-12T00:00:00.000Z')
+  const { onboarded, ...older } = settings
+  const file = parseAndValidate(JSON.stringify({ ...rest, settings: older })).backup!
+  expect(backupToSnapshot(file).settings).toEqual({
+    ...older,
+    onboarded: DEFAULT_SETTINGS.onboarded,
+  })
+})
+
+describe('whatever the app stores as a limit, its own restore accepts', () => {
+  /** An app that holds these tiers, backed up and offered to the restore. `store` is how it keeps them. */
+  const errors = (bands: Band[], store: (snapshot: Snapshot) => Snapshot = (kept) => kept) => {
+    const items = [makeItem({ dataType: 'number' }), makeItem({ dataType: 'time' })]
+    const versions = items.map((item) =>
+      makeVersion(item.id, { bands, effectiveFrom: '2026-01-01' }),
+    )
+    const snapshot = store({ items, versions, records: [], settings: DEFAULT_SETTINGS })
+    return parseAndValidate(serializeBackup(buildBackup(snapshot, '2026-03-12T00:00:00.000Z')))
+      .errors
+  }
+  const asOnTheServer = (snapshot: Snapshot): Snapshot => JSON.parse(JSON.stringify(snapshot))
+
+  it('typed in any way', () => {
+    const typed = [
+      '',
+      ' ',
+      '23：00',
+      '24:00',
+      '25:00',
+      '7:3',
+      '7:30',
+      '99:99',
+      '2,000',
+      '2，000',
+      '1,2',
+      'abc',
+    ]
+    typed.push(
+      '-5',
+      '7.',
+      '.5',
+      '1e999',
+      '-1e999',
+      'Infinity',
+      'NaN',
+      'null',
+      '0x1f',
+      '23:00:00',
+      '１２：００',
+    )
+    // And 5000 more, always the same ones, of what a hand finds on such a keyboard.
+    const keys = [...'0123456789:：.,，。-+ 　eExX半點分ml%/']
+    let seed = 20261225
+    const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n
+    for (let i = 0; i < 5000; i++) {
+      typed.push(Array.from({ length: 1 + next(7) }, () => keys[next(keys.length)]).join(''))
+    }
+    for (const text of typed) {
+      const bands = [
+        toBand('diamond', { min: text }),
+        toBand('gold', { max: text }),
+        toBand('silver', { min: text, max: text }),
+      ]
+      expect({ text, errors: errors(bands) }).toEqual({ text, errors: [] })
+      expect({ text, errors: errors(bands, asOnTheServer) }).toEqual({ text, errors: [] })
+    }
+  })
+
+  it('or stored by a dialog before this one', () => {
+    const held = [null, NaN, '7:30', '24:00', '99:99', 0, 60] as unknown as number[]
+    for (const limit of held) expect(errors([{ badge: 'gold', max: limit }])).toEqual([])
+  })
+
+  it('but not what no dialog ever stored', () => {
+    for (const limit of ['tonight', {}, [], true] as unknown as string[]) {
+      expect(errors([{ badge: 'gold', max: limit }])).toHaveLength(2) // one for each item
+    }
   })
 })
 

@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { Band, Category, DataType, Item, Scoring } from '../types'
 import { BADGE_ICON, BADGE_ORDER, CATEGORIES, CATEGORY_LABEL } from '../types'
 import { today } from '../lib/dates'
+import { anchorFor, toBand } from '../lib/limits'
 import { ALL_DAYS, PRESETS } from '../lib/presets'
 import { versionInForce } from '../lib/versions'
-import type { CustomItemInput, Store } from '../store'
+import { newIds, type CustomItemInput, type Store } from '../store'
 import { ItemEditorDialog } from './ItemEditor'
 
 export function Plan({ store }: { store: Store }) {
@@ -75,7 +76,7 @@ export function Plan({ store }: { store: Store }) {
                   key={p.key}
                   type="button"
                   className="small"
-                  onClick={() => void store.addPresetItem(p, todayKey)}
+                  onClick={() => void store.addPresetItems([p], todayKey)}
                 >
                   ＋ {p.name}
                 </button>
@@ -148,12 +149,14 @@ function CustomItemDialog({ store, onClose }: { store: Store; onClose: () => voi
   const [unit, setUnit] = useState('')
   const [direction, setDirection] = useState<'atLeast' | 'atMost' | 'range'>('atLeast')
   const [bounds, setBounds] = useState<Record<string, string>>({})
+  const saving = useRef(false)
+  const [ids] = useState(newIds)
 
   const needsBands = dataType === 'number' || dataType === 'duration' || dataType === 'time'
   const boundKey = direction === 'atMost' ? 'max' : 'min'
 
   const save = async () => {
-    if (!name.trim()) return
+    if (!name.trim() || saving.current) return // a second tap would make a second item
     let bands: Band[] | undefined
     let scoring: Scoring = 'tiered'
 
@@ -163,11 +166,7 @@ function CustomItemDialog({ store, onClose }: { store: Store; onClose: () => voi
         // No thresholds given — recording it is the point, like body weight.
         scoring = 'recorded'
       } else {
-        bands = filled.map((badge) => {
-          const raw = bounds[badge].trim()
-          const value: number | string = /^\d{1,2}:\d{2}$/.test(raw) ? raw : Number(raw)
-          return { badge, [boundKey]: value } as Band
-        })
+        bands = filled.map((badge) => toBand(badge, { [boundKey]: bounds[badge] }))
       }
     } else if (dataType === 'text') {
       scoring = 'none'
@@ -181,13 +180,18 @@ function CustomItemDialog({ store, onClose }: { store: Store; onClose: () => voi
       scoring,
       direction: needsBands ? direction : undefined,
       bands,
-      anchor: dataType === 'time' ? 'midnight' : undefined,
+      anchor: dataType === 'time' ? anchorFor(bands) : undefined,
       choiceMap: dataType === 'boolean' ? { yes: 'gold', no: 'miss' } : undefined,
       required: scoring !== 'none',
       applicableDays: ALL_DAYS,
     }
-    await store.addCustomItem(input, today())
-    onClose()
+    saving.current = true
+    try {
+      await store.addCustomItem(input, today(), ids)
+      onClose()
+    } finally {
+      saving.current = false
+    }
   }
 
   return (

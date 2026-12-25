@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import type { Band, Item, ItemVersion } from '../types'
+import type { Item, ItemVersion } from '../types'
 import { BADGE_ICON, BADGE_LABEL } from '../types'
-import { today } from '../lib/dates'
+import { isValidDateKey, today } from '../lib/dates'
+import { toBand } from '../lib/limits'
 import { sortVersions } from '../lib/versions'
-import type { Store } from '../store'
+import { newId, type Store } from '../store'
 
 const DAY_LABELS = ['日', '一', '二', '三', '四', '五', '六']
 
@@ -35,38 +36,39 @@ export function ItemEditorDialog({
   const sorted = sortVersions(versions)
   const base = sorted.at(-1)!
   const [draft, setDraft] = useState<ItemVersion>({ ...base, ...seed?.patch })
+  // What is in the boxes. It becomes limits once, on saving: "7." is no number yet, and "23:" no time.
+  const [limits, setLimits] = useState(() =>
+    (draft.bands ?? []).map(({ min = '', max = '' }) => ({ min: String(min), max: String(max) })),
+  )
   const [effectiveFrom, setEffectiveFrom] = useState(today())
+  // What is in the date box. A date typed on a keyboard is none until its last part is in, and putting the old one
+  // back meanwhile spoils what is being typed.
+  const [dateBox, setDateBox] = useState(effectiveFrom)
   const [saving, setSaving] = useState(false)
+  const [versionId] = useState(newId)
 
-  const setBand = (index: number, key: 'min' | 'max', raw: string) => {
-    setDraft((d) => {
-      const bands = [...(d.bands ?? [])]
-      const band: Band = { ...bands[index] }
-      if (raw === '') {
-        delete band[key]
-      } else {
-        band[key] = /^\d{2}:\d{2}$/.test(raw) ? raw : Number(raw)
-      }
-      bands[index] = band
-      return { ...d, bands }
-    })
-  }
+  const setLimit = (index: number, key: 'min' | 'max', text: string) =>
+    setLimits((rows) => rows.map((row, i) => (i === index ? { ...row, [key]: text } : row)))
 
   const save = async () => {
     setSaving(true)
-    await store.appendVersion(
-      item.id,
-      {
-        enabled: draft.enabled,
-        required: draft.required,
-        applicableDays: draft.applicableDays,
-        bands: draft.bands,
-        note: draft.note,
-      },
-      effectiveFrom,
-    )
-    setSaving(false)
-    onClose()
+    try {
+      await store.appendVersion(
+        item.id,
+        {
+          enabled: draft.enabled,
+          required: draft.required,
+          applicableDays: draft.applicableDays,
+          bands: draft.bands?.map(({ badge }, i) => toBand(badge, limits[i])),
+          note: draft.note,
+        },
+        effectiveFrom,
+        versionId,
+      )
+      onClose()
+    } finally {
+      setSaving(false) // after a refusal as well: what was typed is still here to be saved again
+    }
   }
 
   const isTime = item.dataType === 'time'
@@ -82,8 +84,12 @@ export function ItemEditorDialog({
           <input
             id="eff"
             type="date"
-            value={effectiveFrom}
-            onChange={(e) => setEffectiveFrom(e.target.value)}
+            value={dateBox}
+            onChange={({ target: { value } }) => {
+              setDateBox(value)
+              if (isValidDateKey(value)) setEffectiveFrom(value)
+            }}
+            onBlur={() => setDateBox(effectiveFrom)}
           />
           <p className="muted">
             這次修改只影響 {effectiveFrom} 起的簽到。之前的日子仍用當時的標準判定，既有結果不會被改寫。
@@ -156,14 +162,14 @@ export function ItemEditorDialog({
                 <input
                   aria-label={`${BADGE_LABEL[band.badge]} 下限`}
                   placeholder="下限（可空）"
-                  value={band.min === undefined ? '' : String(band.min)}
-                  onChange={(e) => setBand(i, 'min', e.target.value)}
+                  value={limits[i].min}
+                  onChange={(e) => setLimit(i, 'min', e.target.value)}
                 />
                 <input
                   aria-label={`${BADGE_LABEL[band.badge]} 上限`}
                   placeholder="上限（可空）"
-                  value={band.max === undefined ? '' : String(band.max)}
-                  onChange={(e) => setBand(i, 'max', e.target.value)}
+                  value={limits[i].max}
+                  onChange={(e) => setLimit(i, 'max', e.target.value)}
                 />
               </div>
             ))}

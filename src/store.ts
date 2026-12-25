@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   Band,
   Category,
@@ -25,7 +25,8 @@ import {
   type Snapshot,
 } from './lib/db'
 import { presetDrift } from './lib/reconcile'
-import { groupVersionsByItem } from './lib/versions'
+import { groupVersionsByItem, sortVersions, versionInForce } from './lib/versions'
+import { WorkingCopy } from './lib/working-copy'
 import { ALL_DAYS, PRESETS, type Preset } from './lib/presets'
 import { CATEGORIES } from './types'
 
@@ -47,24 +48,50 @@ export function newId(): string {
   return crypto.randomUUID()
 }
 
+/**
+ * The ids of an item that is being added. Every try uses the same ones: a save that failed may have been stored
+ * with only its answer lost, and then the next try writes over it instead of making a second item.
+ */
+export interface NewIds {
+  item: string
+  version: string
+}
+export const newIds = (): NewIds => ({ item: newId(), version: newId() })
+
+function withItem(data: Snapshot, item: Item, version: ItemVersion): Snapshot {
+  return {
+    ...data,
+    items: sortItems([...data.items.filter((i) => i.id !== item.id), item]),
+    versions: [...data.versions.filter((v) => v.id !== version.id), version],
+  }
+}
+
 export interface Store {
   loading: boolean
   snapshot: Snapshot
   versionsByItem: Map<string, ItemVersion[]>
   recordsByKey: Map<string, DayRecord>
   reload: () => Promise<void>
-  setValue: (itemId: string, date: string, value: RecordValue) => Promise<void>
-  setNotApplicable: (itemId: string, date: string, flag: boolean) => Promise<void>
-  addPresetItem: (preset: Preset, effectiveFrom: string) => Promise<Item>
+  /** With `was`: only while the stored value is still that one (null: none); false when it is not. */
+  setValue: (
+    itemId: string,
+    date: string,
+    value: RecordValue,
+    was?: RecordValue | RecordValue[],
+  ) => Promise<boolean>
+  setNotApplicable: (itemId: string, date: string, flag: boolean) => Promise<boolean>
   addPresetItems: (presets: Preset[], effectiveFrom: string) => Promise<void>
-  addCustomItem: (input: CustomItemInput, effectiveFrom: string) => Promise<Item>
+  addCustomItem: (input: CustomItemInput, effectiveFrom: string, ids: NewIds) => Promise<void>
   appendVersion: (
     itemId: string,
     patch: Partial<Omit<ItemVersion, 'id' | 'itemId' | 'createdAt'>>,
     effectiveFrom: string,
+    id: string,
   ) => Promise<void>
   removeItem: (itemId: string) => Promise<void>
   updateSettings: (patch: Partial<Settings>) => Promise<void>
+  /** Everything as it is stored now, by this and every other device: for a backup file. */
+  readAgain: () => Promise<Snapshot>
   applyRestore: (next: Snapshot) => Promise<void>
 }
 
@@ -90,24 +117,33 @@ const EMPTY: Snapshot = {
   settings: { lastBackupAt: null, suggestionSnoozedUntil: {}, onboarded: false },
 }
 
+async function load(): Promise<Snapshot> {
+  let next = await loadSnapshot()
+  // An install created before a preset changed shape still holds the old
+  // definition. Re-point it here, once, before anything renders — otherwise
+  // the phone keeps the retired control forever while a fresh install shows
+  // the new one. A no-op on every load after the first.
+  const drift = presetDrift(next.items, next.versions)
+  if (drift.items.length > 0 || drift.versions.length > 0) {
+    await putDefinitions(drift.items, drift.versions)
+    next = await loadSnapshot()
+  }
+  return { ...next, items: sortItems(next.items) }
+}
+
 export function useStore(): Store {
   const [snapshot, setSnapshot] = useState<Snapshot>(EMPTY)
   const [loading, setLoading] = useState(true)
-
+  const [copy] = useState(
+    () =>
+      new WorkingCopy(EMPTY, load, (latest) => {
+        setSnapshot(latest)
+        setLoading(false)
+      }),
+  )
   const reload = useCallback(async () => {
-    let next = await loadSnapshot()
-    // An install created before a preset changed shape still holds the old
-    // definition. Re-point it here, once, before anything renders — otherwise
-    // the phone keeps the retired control forever while a fresh install shows
-    // the new one. A no-op on every load after the first.
-    const drift = presetDrift(next.items, next.versions)
-    if (drift.items.length > 0 || drift.versions.length > 0) {
-      await putDefinitions(drift.items, drift.versions)
-      next = await loadSnapshot()
-    }
-    setSnapshot({ ...next, items: sortItems(next.items) })
-    setLoading(false)
-  }, [])
+    await copy.reload()
+  }, [copy])
 
   useEffect(() => {
     void reload()
@@ -121,6 +157,15 @@ export function useStore(): Store {
     return () => window.removeEventListener('checkin:stale', onStale)
   }, [reload])
 
+  // A page that is left may never see the answer the waiting changes wait for.
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') copy.sendNow()
+    }
+    document.addEventListener('visibilitychange', onHide)
+    return () => document.removeEventListener('visibilitychange', onHide)
+  }, [copy])
+
   const versionsByItem = useMemo(() => groupVersionsByItem(snapshot.versions), [snapshot.versions])
   const recordsByKey = useMemo(() => {
     const m = new Map<string, DayRecord>()
@@ -129,37 +174,39 @@ export function useStore(): Store {
   }, [snapshot.records])
 
   const writeRecord = useCallback(
-    async (itemId: string, date: string, mutate: (prev: DayRecord | null) => DayRecord | null) => {
+    async (
+      itemId: string,
+      date: string,
+      mutate: (prev: DayRecord | null) => DayRecord | null,
+      was?: RecordValue | RecordValue[],
+    ) => {
       const key = `${date}|${itemId}`
-      const prev = snapshot.records.find((r) => r.key === key) ?? null
-      const next = mutate(prev)
-      if (next === null) {
-        await deleteRecord(key)
-      } else {
-        await putRecord(next)
-      }
-      await reload()
+      const next = mutate(copy.latest.records.find((r) => r.key === key) ?? null)
+      const saved = copy.change(key, {
+        lay: (data) => {
+          const others = data.records.filter((r) => r.key !== key)
+          return { ...data, records: next ? [...others, next] : others }
+        },
+        save: () => (next ? putRecord(next, was) : deleteRecord(key, was)),
+      })
+      if (document.visibilityState === 'hidden') copy.sendNow() // a note flushed on the way out
+      return saved
     },
-    [snapshot.records, reload],
+    [copy],
   )
 
   const currentVersionId = useCallback(
     (itemId: string, date: string): string => {
-      const versions = versionsByItem.get(itemId) ?? []
-      let best: ItemVersion | null = null
-      for (const v of versions) {
-        if (v.effectiveFrom > date) continue
-        if (!best || v.effectiveFrom > best.effectiveFrom) best = v
-      }
-      return best?.id ?? ''
+      const versions = copy.latest.versions.filter((v) => v.itemId === itemId)
+      return versionInForce(versions, date)?.id ?? ''
     },
-    [versionsByItem],
+    [copy],
   )
 
   const setValue = useCallback(
-    async (itemId: string, date: string, value: RecordValue) => {
+    async (itemId: string, date: string, value: RecordValue, was?: RecordValue | RecordValue[]) => {
       const now = new Date().toISOString()
-      await writeRecord(itemId, date, (prev) => {
+      const entered = (prev: DayRecord | null) => {
         // Clearing a field with nothing else recorded removes the row entirely,
         // so the day reads as genuinely unfilled rather than filled-with-null.
         if ((value === null || value === '') && !prev?.notApplicable) return null
@@ -173,7 +220,8 @@ export function useStore(): Store {
           filledAt: prev?.filledAt ?? now,
           updatedAt: now,
         }
-      })
+      }
+      return writeRecord(itemId, date, entered, was)
     },
     [writeRecord, currentVersionId],
   )
@@ -181,7 +229,7 @@ export function useStore(): Store {
   const setNotApplicable = useCallback(
     async (itemId: string, date: string, flag: boolean) => {
       const now = new Date().toISOString()
-      await writeRecord(itemId, date, (prev) => {
+      return writeRecord(itemId, date, (prev) => {
         if (!flag && (prev?.value === null || prev?.value === undefined)) return null
         return {
           key: `${date}|${itemId}`,
@@ -198,47 +246,20 @@ export function useStore(): Store {
     [writeRecord, currentVersionId],
   )
 
-  const addPresetItem = useCallback(
-    async (preset: Preset, effectiveFrom: string) => {
-      const now = new Date().toISOString()
-      const item: Item = {
-        id: newId(),
-        category: preset.category,
-        name: preset.name,
-        dataType: preset.dataType,
-        unit: preset.unit,
-        createdAt: now,
-        presetKey: preset.key,
-      }
-      const version: ItemVersion = {
-        id: newId(),
-        itemId: item.id,
-        effectiveFrom,
-        enabled: true,
-        required: preset.required ?? preset.scoring !== 'none',
-        applicableDays: preset.applicableDays ?? ALL_DAYS,
-        scoring: preset.scoring,
-        direction: preset.direction,
-        anchor: preset.anchor,
-        choiceMap: preset.choiceMap,
-        choices: preset.choices,
-        weeklyCap: preset.weeklyCap,
-        createdAt: now,
-      }
-      await putItemWithVersion(item, version)
-      await reload()
-      return item
-    },
-    [reload],
-  )
-
-  /** First-run setup: everything the user picked lands in one write. */
+  /** Several, as in the first-run setup, land in one write. A preset that is there, or on its way, is left out. */
+  const adding = useRef(new Set<string>())
+  const presetIds = useRef(new Map<string, NewIds>())
   const addPresetItems = useCallback(
     async (presets: Preset[], effectiveFrom: string) => {
+      const taken = new Set([...adding.current, ...copy.latest.items.map((i) => i.presetKey)])
+      const wanted = presets.filter((p) => !taken.has(p.key))
+      if (wanted.length === 0) return
       const now = new Date().toISOString()
-      const pairs = presets.map((preset) => {
+      const pairs = wanted.map((preset) => {
+        const ids = presetIds.current.get(preset.key) ?? newIds()
+        presetIds.current.set(preset.key, ids)
         const item: Item = {
-          id: newId(),
+          id: ids.item,
           category: preset.category,
           name: preset.name,
           dataType: preset.dataType,
@@ -247,7 +268,7 @@ export function useStore(): Store {
           presetKey: preset.key,
         }
         const version: ItemVersion = {
-          id: newId(),
+          id: ids.version,
           itemId: item.id,
           effectiveFrom,
           enabled: true,
@@ -263,17 +284,23 @@ export function useStore(): Store {
         }
         return { item, version }
       })
-      await putItemsWithVersions(pairs)
-      await reload()
+      for (const { key } of wanted) adding.current.add(key)
+      try {
+        await putItemsWithVersions(pairs)
+        copy.landed((data) => pairs.reduce((d, p) => withItem(d, p.item, p.version), data))
+        for (const { key } of wanted) presetIds.current.delete(key)
+      } finally {
+        for (const { key } of wanted) adding.current.delete(key)
+      }
     },
-    [reload],
+    [copy],
   )
 
   const addCustomItem = useCallback(
-    async (input: CustomItemInput, effectiveFrom: string) => {
+    async (input: CustomItemInput, effectiveFrom: string, ids: NewIds) => {
       const now = new Date().toISOString()
       const item: Item = {
-        id: newId(),
+        id: ids.item,
         category: input.category,
         name: input.name,
         dataType: input.dataType,
@@ -281,7 +308,7 @@ export function useStore(): Store {
         createdAt: now,
       }
       const version: ItemVersion = {
-        id: newId(),
+        id: ids.version,
         itemId: item.id,
         effectiveFrom,
         enabled: true,
@@ -296,10 +323,9 @@ export function useStore(): Store {
         createdAt: now,
       }
       await putItemWithVersion(item, version)
-      await reload()
-      return item
+      copy.landed((data) => withItem(data, item, version))
     },
-    [reload],
+    [copy],
   )
 
   /**
@@ -311,47 +337,65 @@ export function useStore(): Store {
       itemId: string,
       patch: Partial<Omit<ItemVersion, 'id' | 'itemId' | 'createdAt'>>,
       effectiveFrom: string,
+      id: string, // the same on every try, like NewIds
     ) => {
-      const versions = versionsByItem.get(itemId) ?? []
-      const base = versions.at(-1)
+      const base = sortVersions(copy.latest.versions.filter((v) => v.itemId === itemId)).at(-1)
       if (!base) return
       const next: ItemVersion = {
         ...base,
         ...patch,
-        id: newId(),
+        id,
         itemId,
         effectiveFrom,
         createdAt: new Date().toISOString(),
       }
       await putVersion(next)
-      await reload()
+      copy.landed((data) => ({
+        ...data,
+        versions: [...data.versions.filter((v) => v.id !== id), next],
+      }))
     },
-    [versionsByItem, reload],
+    [copy],
   )
 
   const removeItem = useCallback(
     async (itemId: string) => {
+      await copy.saved() // a record of it that is still on its way would outlive it
       await deleteItemCascade(itemId)
-      await reload()
+      copy.landed((data) => ({
+        ...data,
+        items: data.items.filter((i) => i.id !== itemId),
+        versions: data.versions.filter((v) => v.itemId !== itemId),
+        records: data.records.filter((r) => r.itemId !== itemId),
+      }))
     },
-    [reload],
+    [copy],
   )
 
   const updateSettings = useCallback(
     async (patch: Partial<Settings>) => {
-      const next = { ...snapshot.settings, ...patch }
-      await saveSettings(next)
-      await reload()
+      const settings = { ...copy.latest.settings, ...patch }
+      await copy.change('settings', {
+        lay: (data) => ({ ...data, settings }),
+        save: () => saveSettings(settings),
+      })
     },
-    [snapshot.settings, reload],
+    [copy],
   )
+
+  const readAgain = useCallback(async () => {
+    await copy.saved()
+    return copy.reload()
+  }, [copy])
 
   const applyRestore = useCallback(
     async (next: Snapshot) => {
+      await copy.saved()
       await replaceAll(next)
+      copy.adopt(next) // from here on nothing starts from the data before it, even if reading it back fails
       await reload()
     },
-    [reload],
+    [copy, reload],
   )
 
   return {
@@ -362,12 +406,12 @@ export function useStore(): Store {
     reload,
     setValue,
     setNotApplicable,
-    addPresetItem,
     addPresetItems,
     addCustomItem,
     appendVersion,
     removeItem,
     updateSettings,
+    readAgain,
     applyRestore,
   }
 }

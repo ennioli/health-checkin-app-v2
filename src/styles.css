@@ -12,7 +12,7 @@
   --ink-2: #4a5d52; /* secondary text (5.7) */
   --rule: #bfd3bb; /* lines, borders (not text) */
   --accent: #0b5f50; /* the active control, 達成 (6.1) */
-  --warn: #9a3a1b; /* destructive actions, errors, 未達 (5.6) */
+  --warn: #8a3c1e; /* destructive actions, errors, 未達 (6.2; = the terminal's ANSI 9, pocs/theme 2026-11-08) */
 
   /* fonts — four roles */
   --font-text:

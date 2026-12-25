@@ -59,6 +59,12 @@ describe('judge — range bands', () => {
   })
 })
 
+it('a tier without limits is not used: it matches nothing', () => {
+  const v = makeVersion('i', { bands: [{ badge: 'diamond' }, { badge: 'gold', min: 2000 }] })
+  expect(judge(1, v)).toBe('miss')
+  expect(judge(2500, v)).toBe('gold')
+})
+
 describe('judge — time with a noon anchor', () => {
   const v = makeVersion('i', { bands: BEDTIME_BANDS, direction: 'atMost', anchor: 'noon' })
 

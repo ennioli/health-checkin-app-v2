@@ -31,7 +31,44 @@ describe('validateBackup — accepts what the app itself produces', () => {
   })
 })
 
+it('accepts a tier without limits, which is a tier that is not used', () => {
+  const b = goodBackup()
+  b.definitions[0].versions[0].bands = [{ badge: 'diamond' }, { badge: 'gold', min: 2000 }]
+  expect(validateBackup(b).errors).toEqual([])
+})
+
+it('accepts settings that lack a field: the app fills in the default', () => {
+  const b = goodBackup()
+  expect(validateBackup({ ...b, settings: {} }).errors).toEqual([])
+})
+
 describe('validateBackup — rejects the whole file', () => {
+  // Each of these once passed, and then no page could draw what had been stored.
+  it.each([
+    ['item.createdAt', undefined],
+    ['item.createdAt', 'yesterday'],
+    ['item.unit', { text: 'ml' }],
+    ['item.unit', null],
+    ['item.presetKey', 7],
+    ['version.note', { text: 'after dinner' }],
+    ['version.direction', 'upwards'],
+    ['version.choices', 'yes,no'],
+    ['version.choices', [{ text: 'yes' }]],
+    ['settings.lastBackupAt', 1770000000],
+    ['settings.lastBackupAt', 'yesterday'],
+    ['settings.suggestionSnoozedUntil', null],
+    ['settings.suggestionSnoozedUntil', { 'item-1': 20260201 }],
+    ['settings.onboarded', 'yes'],
+  ])('rejects %s = %j, and names it', (field, value) => {
+    const b = JSON.parse(JSON.stringify(goodBackup()))
+    const [part, key] = field.split('.')
+    const [{ item, versions }] = b.definitions
+    Object.assign({ item, version: versions[0], settings: b.settings }[part]!, { [key]: value })
+    const { ok, errors } = validateBackup(b)
+    expect(ok).toBe(false)
+    expect(errors).toEqual([expect.stringContaining(key)])
+  })
+
   it('rejects malformed JSON', () => {
     const result = parseAndValidate('{ not json')
     expect(result.ok).toBe(false)

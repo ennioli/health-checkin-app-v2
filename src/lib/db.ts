@@ -1,5 +1,5 @@
 import { openDB, type IDBPDatabase } from 'idb'
-import type { DayRecord, Item, ItemVersion, Settings } from '../types'
+import type { DayRecord, Item, ItemVersion, RecordValue, Settings } from '../types'
 import { DEFAULT_SETTINGS } from '../types'
 
 export const DB_NAME = 'health-checkin-v2'
@@ -58,8 +58,51 @@ export async function resetDBHandle(): Promise<void> {
   dbPromise = null
 }
 
+const UNSAVED = 'checkin-unsaved-v1'
+
+/** Records on their way into IndexedDB, by key; null for one that is to go. */
+function readUnsaved(): Record<string, DayRecord | null> {
+  try {
+    return JSON.parse(localStorage.getItem(UNSAVED) ?? '{}')
+  } catch {
+    return {}
+  }
+}
+
+function writeUnsaved(unsaved: Record<string, DayRecord | null>): void {
+  try {
+    if (Object.keys(unsaved).length > 0) localStorage.setItem(UNSAVED, JSON.stringify(unsaved))
+    else localStorage.removeItem(UNSAVED)
+  } catch {
+    // Storage can refuse (blocked, full); IndexedDB alone still does while the page stays.
+  }
+}
+
+/**
+ * Put a record, or with null take it out.
+ *
+ * The browser drops an IndexedDB write that begins while the page is being
+ * left, which lost the note flushed on the way out. localStorage is written
+ * before the call returns, so the record waits there until IndexedDB has it,
+ * and the next load finishes what a closed page could not.
+ */
+async function saveRecord(key: string, record: DayRecord | null): Promise<void> {
+  writeUnsaved({ ...readUnsaved(), [key]: record })
+  const db = await getDB()
+  if (record) await db.put('records', record)
+  else await db.delete('records', key)
+  const { [key]: left, ...others } = readUnsaved()
+  // Not the same: a newer one is on its way and still needs its copy.
+  if (JSON.stringify(left) === JSON.stringify(record)) writeUnsaved(others)
+}
+
 export async function loadSnapshot(): Promise<Snapshot> {
   const db = await getDB()
+  for (const key of Object.keys(readUnsaved())) {
+    const { [key]: record } = readUnsaved() // as it is by now: the one before may have taken a while
+    if (record === undefined) continue
+    await saveRecord(key, record).catch(() => {}) // one bad record must not keep the app shut
+  }
   const [items, versions, records, settings] = await Promise.all([
     db.getAll('items') as Promise<Item[]>,
     db.getAll('itemVersions') as Promise<ItemVersion[]>,
@@ -124,14 +167,21 @@ export async function putDefinitions(
   await tx.done
 }
 
-export async function putRecord(record: DayRecord): Promise<void> {
-  const db = await getDB()
-  await db.put('records', record)
+/** `_was` is for the server build (db-server.ts): no other device writes into this browser, so nothing gives way. */
+export async function putRecord(
+  record: DayRecord,
+  _was?: RecordValue | RecordValue[],
+): Promise<boolean> {
+  await saveRecord(record.key, record)
+  return true
 }
 
-export async function deleteRecord(key: string): Promise<void> {
-  const db = await getDB()
-  await db.delete('records', key)
+export async function deleteRecord(
+  key: string,
+  _was?: RecordValue | RecordValue[],
+): Promise<boolean> {
+  await saveRecord(key, null)
+  return true
 }
 
 export async function saveSettings(settings: Settings): Promise<void> {
@@ -152,6 +202,9 @@ export async function deleteItemCascade(itemId: string): Promise<void> {
     ...recordKeys.map((k) => records.delete(k)),
     tx.done,
   ])
+  // One still waiting would come back without its item, and a backup with such a record is refused.
+  const unsaved = Object.entries(readUnsaved())
+  writeUnsaved(Object.fromEntries(unsaved.filter(([key]) => !key.endsWith(`|${itemId}`))))
 }
 
 /**
@@ -200,6 +253,7 @@ export async function replaceAll(
     }
     await meta.put(next.settings, 'settings')
     await done
+    writeUnsaved({}) // what still waited is replaced as well
   } catch (err) {
     try {
       tx.abort()

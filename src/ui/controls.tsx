@@ -102,6 +102,8 @@ export function Toggle({
   )
 }
 
+const NOT_STORED_MS = 2000
+
 /**
  * Numeric field with explicit ▲▼ steppers. iOS renders no spinner on a bare
  * number input, so without these the phone would have no tap-to-adjust at
@@ -114,6 +116,7 @@ export function Toggle({
  * null, which put the suggestion straight back (owner report, 2026-09-13).
  */
 function NumField({
+  recordKey,
   ariaLabel,
   shown,
   suggestion,
@@ -121,6 +124,7 @@ function NumField({
   disabled,
   onCommit,
 }: {
+  recordKey: string
   ariaLabel: string
   /** The recorded value as a string, or '' while nothing is recorded. */
   shown: string
@@ -128,8 +132,21 @@ function NumField({
   suggestion?: string
   step: number
   disabled?: boolean
-  onCommit: (value: number | null, raw?: string) => void
+  onCommit: (value: number | null, raw?: string) => Promise<unknown>
 }) {
+  // What is being typed, and for which record. It stays in the box until the
+  // field is left: the store knows "70.0" only as 70, and neither a save nor a
+  // download may change the box under the typist's fingers.
+  const [typed, setTyped] = useState<{ recordKey: string; text: string } | null>(null)
+  const type = ({ value: text, validity }: HTMLInputElement) => {
+    const now = { recordKey, text }
+    setTyped(now)
+    if (validity.badInput) return // "70e" reads as '', but the field is not empty
+    onCommit(text === '' ? null : Number(text)).catch(() => {
+      // Not stored. Show what is, once the typing has stopped.
+      setTimeout(() => setTyped((t) => (t === now ? null : t)), NOT_STORED_MS)
+    })
+  }
   const decimals = Number.isInteger(step) ? 0 : 1
   const bump = (dir: 1 | -1) => {
     // An empty field steps off the suggestion, so one tap still commits
@@ -137,7 +154,8 @@ function NumField({
     const from = shown !== '' ? shown : (suggestion ?? '')
     const base = from === '' ? 0 : Number(from)
     const next = Number((base + dir * step).toFixed(decimals))
-    onCommit(next)
+    setTyped(null)
+    void onCommit(next)
   }
   return (
     <span className="stepper">
@@ -148,14 +166,27 @@ function NumField({
         placeholder={suggestion ?? '—'}
         aria-label={ariaLabel}
         disabled={disabled}
-        value={shown}
-        onChange={(e) => onCommit(e.target.value === '' ? null : Number(e.target.value))}
+        value={typed?.recordKey === recordKey ? typed.text : shown}
+        onChange={(e) => type(e.target)}
+        onBlur={() => setTyped(null)}
       />
       <span className="stepper-btns">
-        <button type="button" tabIndex={-1} aria-label={`${ariaLabel} 增加`} disabled={disabled} onClick={() => bump(1)}>
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={`${ariaLabel} 增加`}
+          disabled={disabled}
+          onClick={() => bump(1)}
+        >
           ▲
         </button>
-        <button type="button" tabIndex={-1} aria-label={`${ariaLabel} 減少`} disabled={disabled} onClick={() => bump(-1)}>
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={`${ariaLabel} 減少`}
+          disabled={disabled}
+          onClick={() => bump(-1)}
+        >
           ▼
         </button>
       </span>
@@ -172,31 +203,32 @@ function NumField({
  * "adjust one number" stays a one-step act.
  */
 export function BPInput({
+  recordKey,
   label,
   value,
   fallback,
   disabled,
   onChange,
 }: {
+  recordKey: string
   label: string
   value: RecordValue
   fallback?: string
   disabled?: boolean
-  onChange: (value: RecordValue) => void
+  onChange: (value: RecordValue) => Promise<unknown>
 }) {
   const committed = typeof value === 'string'
   const [defSys, defDia] = (fallback ?? '/').split('/')
   const [sys, dia] = committed ? (value as string).split('/') : ['', '']
-  // What an edit to one half commits the other, untouched half at.
-  const baseSys = sys !== '' ? sys : (defSys ?? '')
-  const baseDia = dia !== '' ? dia : (defDia ?? '')
-  const emit = (s: string, d: string) => {
-    if (s === '' && d === '') onChange(null)
-    else onChange(`${s}/${d}`)
-  }
+  // What an edit to one half commits the other at: its default on the first entry, after that what is recorded,
+  // so a half that was cleared stays empty.
+  const baseSys = committed ? sys : (defSys ?? '')
+  const baseDia = committed ? (dia ?? '') : (defDia ?? '')
+  const emit = (s: string, d: string) => onChange(s === '' && d === '' ? null : `${s}/${d}`)
   return (
     <div className="row" role="group" aria-label={label} style={{ gap: 4, flexWrap: 'nowrap' }}>
       <NumField
+        recordKey={recordKey}
         ariaLabel={`${label} 收縮壓`}
         shown={sys ?? ''}
         suggestion={defSys || undefined}
@@ -206,6 +238,7 @@ export function BPInput({
       />
       <span className="muted">/</span>
       <NumField
+        recordKey={recordKey}
         ariaLabel={`${label} 舒張壓`}
         shown={dia ?? ''}
         suggestion={defDia || undefined}
@@ -273,10 +306,11 @@ export function TextField({
   label: string
   value: RecordValue
   disabled?: boolean
-  onChange: (value: RecordValue) => void
+  onChange: (value: RecordValue, was?: RecordValue | RecordValue[]) => Promise<boolean>
 }) {
   const committed = typeof value === 'string' ? value : ''
   const [draft, setDraft] = useState(committed)
+  const box = useRef<HTMLTextAreaElement>(null)
   // Composing = the IME is holding an unconfirmed buffer; dirty = the draft is
   // ahead of the store. Refs, not state: both are read inside timers and event
   // handlers that must see the current value, not the one from their render.
@@ -286,19 +320,46 @@ export function TextField({
   // Latest onChange, so the unmount flush never fires a stale closure.
   const emit = useRef(onChange)
   emit.current = onChange
+  // Words that could not be stored stay in the box and go out again on the next
+  // pause, on blur or on leaving, whichever comes first. That can be hours
+  // later, so they may only replace what is this box's own (`own`): the note
+  // they started from and all it has sent since, as an answer can get lost or
+  // still be on its way. One written on another device since then stays.
+  const refused = useRef(false)
+  const own = useRef([{ text: committed }])
+  const sending = useRef(0)
 
   // Adopt an external change (a restore, a day switch) only when this field is
   // not mid-edit — otherwise it would yank the text out from under the typist.
   useEffect(() => {
-    if (!dirty.current && !composing.current) setDraft(committed)
+    if (dirty.current || composing.current) return
+    setDraft(committed)
+    if (sending.current === 0) own.current = [{ text: committed }]
   }, [committed])
 
-  const commit = (text: string) => {
+  const commit = async (text: string) => {
     if (timer.current) clearTimeout(timer.current)
     timer.current = null
     if (!dirty.current) return
     dirty.current = false
-    emit.current(text === '' ? null : text)
+    sending.current++
+    const was = refused.current ? own.current.map((sent) => sent.text || null) : undefined
+    // Sent before and still not in: listed once, or every look at the app would make the request longer, until it
+    // is too long to outlive the page.
+    const sent = own.current.find((one) => one.text === text) ?? { text }
+    if (!own.current.includes(sent)) own.current.push(sent)
+    const stored = await emit.current(text || null, was).catch(() => null)
+    sending.current--
+    if (stored) {
+      refused.current = false
+      own.current = own.current.slice(own.current.indexOf(sent)) // and what was sent after it
+      return
+    }
+    if (stored === null) refused.current = true
+    if (dirty.current) return // more was typed since, and goes out with these words
+    // They stay in the box: until they are in, or until he leaves it to the newer note.
+    if (stored === null || box.current?.matches(':focus')) dirty.current = true
+    else refused.current = false
   }
 
   const schedule = (text: string) => {
@@ -306,7 +367,7 @@ export function TextField({
     timer.current = setTimeout(() => {
       // A pause inside composition is still composition — wait for it to end.
       if (composing.current) return schedule(text)
-      commit(text)
+      void commit(text)
     }, TEXT_COMMIT_MS)
   }
 
@@ -315,7 +376,7 @@ export function TextField({
   const latest = useRef(draft)
   latest.current = draft
   useEffect(() => {
-    const flush = () => commit(latest.current)
+    const flush = () => void commit(latest.current)
     window.addEventListener('pagehide', flush)
     document.addEventListener('visibilitychange', flush)
     return () => {
@@ -327,6 +388,7 @@ export function TextField({
 
   return (
     <textarea
+      ref={box}
       aria-label={label}
       disabled={disabled}
       value={draft}
@@ -349,13 +411,14 @@ export function TextField({
         setDraft(text)
         if (!composing.current) schedule(text)
       }}
-      onBlur={(e) => commit(e.target.value)}
+      onBlur={(e) => void commit(e.target.value)}
     />
   )
 }
 
 /** Renders the right control for an item's data type. */
 export function ItemControl({
+  recordKey,
   item,
   version,
   value,
@@ -364,6 +427,8 @@ export function ItemControl({
   disabled,
   onChange,
 }: {
+  /** Which record the control edits: a day switch puts another one into the same control. */
+  recordKey: string
   item: Item
   version: ItemVersion
   value: RecordValue
@@ -372,7 +437,11 @@ export function ItemControl({
   /** Last recorded value, preferred over the preset default when present. */
   carried?: number
   disabled?: boolean
-  onChange: (value: RecordValue) => void
+  /**
+   * Rejects when the value could not be stored. With `was` it replaces that value only: false when the stored one
+   * is another by now.
+   */
+  onChange: (value: RecordValue, was?: RecordValue | RecordValue[]) => Promise<boolean>
 }) {
   switch (item.dataType) {
     case 'fiveLevel':
@@ -386,6 +455,7 @@ export function ItemControl({
     case 'bp':
       return (
         <BPInput
+          recordKey={recordKey}
           label={item.name}
           value={value}
           fallback={typeof fallback === 'string' ? fallback : undefined}
@@ -394,7 +464,15 @@ export function ItemControl({
         />
       )
     case 'text':
-      return <TextField label={item.name} value={value} disabled={disabled} onChange={onChange} />
+      return (
+        <TextField
+          key={recordKey} // a new day gets a new field; the old one saves its draft as it goes
+          label={item.name}
+          value={value}
+          disabled={disabled}
+          onChange={onChange}
+        />
+      )
     case 'time':
       return (
         <input
@@ -441,6 +519,7 @@ export function ItemControl({
       return (
         <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
           <NumField
+            recordKey={recordKey}
             ariaLabel={item.name}
             shown={shown}
             suggestion={suggestion}
